@@ -5412,7 +5412,7 @@ in
       exec = "${telGvoice}/bin/tel-gvoice %u";
       terminal = false;
       type = "Application";
-      icon = "call-start";
+      icon = "${iconDir}/Google Voice.svg";
       categories = [ "Network" "Telephony" ];
       mimeType = [ "x-scheme-handler/tel" ];
       startupNotify = true;
@@ -5428,7 +5428,7 @@ in
       exec = "${telFi}/bin/tel-fi %u";
       terminal = false;
       type = "Application";
-      icon = "call-start";
+      icon = "${iconDir}/Google Fi.svg";
       categories = [ "Network" "Telephony" ];
       mimeType = [ "x-scheme-handler/tel" ];
       startupNotify = true;
