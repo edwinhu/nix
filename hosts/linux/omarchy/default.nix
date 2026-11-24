@@ -751,6 +751,12 @@ exit 0
   telGvoice = pkgs.writeShellScriptBin "tel-gvoice" ''
     exec ${pkgs.bash}/bin/bash ${./files/tel-gvoice} "$@"
   '';
+  # tel: link handler for the Google Fi number: opens Fi web calls and types the
+  # number into its dialer over CDP (the page takes no number parameter). Never
+  # presses Enter. Registered by the google-fi-calls desktop entry below.
+  telFi = pkgs.writeShellScriptBin "tel-fi" ''
+    exec ${pkgs.python3.withPackages (ps: [ ps.websocket-client ])}/bin/python3 -I ${./files/tel-fi.py} "$@"
+  '';
   brscanPdf = pkgs.writeShellScriptBin "brscan-pdf" ''
     set -uo pipefail
     export LD_LIBRARY_PATH="${brscanBackends}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -2398,11 +2404,11 @@ in
         ${pkgs.bash}/bin/bash "$HOME/dotfiles/scripts/setup-claude-symlinks.sh" || true
     '';
 
-    # tel: -> Google Voice (see the google-voice desktop entry). mimeapps.list is
+    # tel: -> Google Fi web calls (see the google-fi-calls desktop entry). mimeapps.list is
     # a plain file here, so this rewrites only this one association and leaves the
     # rest of the user's imperative choices alone. Idempotent.
     activation.telHandler = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-      $DRY_RUN_CMD ${pkgs.xdg-utils}/bin/xdg-mime default google-voice.desktop \
+      $DRY_RUN_CMD ${pkgs.xdg-utils}/bin/xdg-mime default google-fi-calls.desktop \
         x-scheme-handler/tel || true
     '';
 
@@ -5412,17 +5418,19 @@ in
       startupNotify = true;
     };
 
-    # Google Fi calling in the browser (Messages for web). A launcher only: tel:
-    # links still go to Google Voice above. Personal profile pinned for the same
-    # profile-picker reason as tel-gvoice.
+    # Google Fi calling in the browser (Messages for web), and the tel: handler
+    # since 2026-11-24 (tel-fi fills the dialer; Enter places the call). Launched
+    # with no argument it just opens the dialer. Google Voice above stays
+    # installed as an alternative handler.
     google-fi-calls = {
       name = "Google Fi Calls";
       comment = "Place calls on the Google Fi number via Messages for web";
-      exec = "/usr/bin/omarchy-launch-webapp https://messages.google.com/fiwebcalls/calls --profile-directory=Default";
+      exec = "${telFi}/bin/tel-fi %u";
       terminal = false;
       type = "Application";
       icon = "call-start";
       categories = [ "Network" "Telephony" ];
+      mimeType = [ "x-scheme-handler/tel" ];
       startupNotify = true;
     };
 
