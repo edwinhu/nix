@@ -5161,6 +5161,22 @@ in
 
   # Desktop entries - only the custom ones not provided by Omarchy
   xdg.desktopEntries = {
+    # aerc's upstream icon replaced with Breeze's flat mail-client envelope (SVG).
+    # Same name as the package's aerc.desktop, so this copy in
+    # ~/.local/share/applications wins and keeps the mailto association.
+    aerc = {
+      name = "aerc";
+      genericName = "Mail Client";
+      comment = "Launches the aerc email client";
+      exec = "aerc %u";
+      terminal = true;
+      type = "Application";
+      icon = "${iconDir}/Mail Client.svg";
+      categories = [ "Office" "Network" "Email" "ConsoleOnly" ];
+      mimeType = [ "x-scheme-handler/mailto" ];
+      settings.Keywords = "Email;Mail;IMAP;SMTP;";
+    };
+
     # linecast's six terminal dashboards, so they are findable in the apps menu
     # (SUPER+ALT+SPACE), which reads XDG entries through Quickshell's
     # DesktopEntries. The package ships none of its own.
