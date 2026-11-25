@@ -176,11 +176,11 @@
         "rust-analyzer-src": "rust-analyzer-src"
       },
       "locked": {
-        "lastModified": 1782900513,
-        "narHash": "sha256-GHrsl1+ysDFgmDQtQSqWS7TiYD2Q58VlwLvnf1+crJM=",
+        "lastModified": 1793537868,
+        "narHash": "sha256-a6WgeC/aUP43oXL+NFDNfBMl7tokr20mUalQRnKT9n8=",
         "owner": "nix-community",
         "repo": "fenix",
-        "rev": "16810aa8f4ad89ca480b1513774e8b6f485fe368",
+        "rev": "ba9210be006df88ed8c14562f97ad4b4ffb048a0",
         "type": "github"
       },
       "original": {
@@ -335,17 +335,17 @@
         "pimalaya": "pimalaya"
       },
       "locked": {
-        "lastModified": 1788005800,
-        "narHash": "sha256-EDvovkphwuGnIKq/UiA7tIY4ovyvdexirfAoreFuyFg=",
+        "lastModified": 1795527517,
+        "narHash": "sha256-itElIoH/d5EYYtTbKzW4YnOPA5mosZjfKhczYYs/T4Q=",
         "owner": "pimalaya",
         "repo": "himalaya-tui",
-        "rev": "1303e56f17788f2a0b41ac3b384c9580a201338e",
+        "rev": "11e9122ca69221ee0a7927923a527c2b5b21ec60",
         "type": "github"
       },
       "original": {
         "owner": "pimalaya",
         "repo": "himalaya-tui",
-        "rev": "1303e56f17788f2a0b41ac3b384c9580a201338e",
+        "rev": "11e9122ca69221ee0a7927923a527c2b5b21ec60",
         "type": "github"
       }
     },
@@ -709,11 +709,11 @@
     "pimalaya": {
       "flake": false,
       "locked": {
-        "lastModified": 1787655793,
-        "narHash": "sha256-SI2JDg/tPha5Xu33GchS1dj+3E/gFOW9kszjDcmUG1M=",
+        "lastModified": 1795525067,
+        "narHash": "sha256-QnBsCRX7YN598AZujyoisXQkfJ0VMXCoRcHnu8y2E/Y=",
         "owner": "pimalaya",
         "repo": "nix",
-        "rev": "cc4f9e1797955a2511a0e7dd6b1b1c997a25d0ee",
+        "rev": "d5d70a942a1bed0d23fc4069725a3404191004fd",
         "type": "github"
       },
       "original": {
@@ -801,11 +801,11 @@
     "rust-analyzer-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1782864348,
-        "narHash": "sha256-NVYhLbaefeIUftPlo3kS6qr0xd8eFJRodEiaHrvFKR4=",
+        "lastModified": 1793356632,
+        "narHash": "sha256-sDRn+SFPNzi5QTa7o8iB2+6TQ6ZBhZ34dLO5I1hVYd4=",
         "owner": "rust-lang",
         "repo": "rust-analyzer",
-        "rev": "0d381ca097a8e0375a19387874d952c0a230ac4f",
+        "rev": "9e0d1ec24eb81de12160ecfa7f31c89735bda951",
         "type": "github"
       },
       "original": {

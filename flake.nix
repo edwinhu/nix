@@ -56,7 +56,7 @@
     # upstream has cut no release at all — no version tag, no tarball — so it
     # is pinned to a master rev.
     himalaya-tui = {
-      url = "github:pimalaya/himalaya-tui/1303e56f17788f2a0b41ac3b384c9580a201338e";
+      url = "github:pimalaya/himalaya-tui/11e9122ca69221ee0a7927923a527c2b5b21ec60";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     home-manager = {
@@ -569,7 +569,7 @@
                 # himalaya-tui is built FROM SOURCE: it has no published binary.
                 himalaya-tui = prev.callPackage ./modules/shared/pimalaya-source.nix {
                   src = inputs.himalaya-tui;
-                  cargoHash = "sha256-do+OaRQ8yOBXzfLWmRZZm6ymbHvy/T3OCDgnyMAuQEM=";
+                  cargoHash = "sha256-3P/TSUm8I9iGyWeYktBC4Ifapb1caP6Kd2E7rbstzkU=";
                 };
                 # chawan from upstream's prebuilt release: nixpkgs is stuck at
                 # 0.3.3, which segfaults rendering some HTML mail via aerc's
