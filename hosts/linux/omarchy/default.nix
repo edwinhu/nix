@@ -13,6 +13,37 @@ let
   # IMPORTANT/STARRED, or a Graph flag / high importance. Everything else stays
   # silent. One journal line per arrival (sender + id, no subject) records the
   # decision; a failed lookup counts as no match.
+  # Popup click target: bring up aerc in its own Ghostty window. It does not
+  # open the specific message: aerc has no open-by-id command (2026-11-24).
+  aercOpenMessage = pkgs.writeShellApplication {
+    name = "aerc-open-message";
+    runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.procps pkgs.util-linux ];
+    text = ''
+      # aerc lives in its own Ghostty window (class org.omarchy.aerc). An aerc
+      # running with no such window (2026-11-24: Ghostty windows that never
+      # mapped) still owns the IPC socket and swallows every command, so when no
+      # window exists, stop any stray aerc before launching a fresh one.
+      sock="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/aerc.sock"
+      # Act only on a successful hyprctl read: a failed one must never kill a
+      # visible aerc.
+      clients=$(hyprctl clients -j 2>/dev/null || true)
+      if [ -n "$clients" ] && ! printf '%s' "$clients" | jq -e 'any(.[]; .class == "org.omarchy.aerc")' >/dev/null 2>&1; then
+        # Stop only an aerc whose parent terminal owns no window: never one a
+        # visible window (and maybe an open composer) belongs to.
+        wins=$(printf '%s' "$clients" | jq -r '.[].pid')
+        for a in $(pgrep -x .aerc-wrapped || true); do
+          pp=$(ps -o ppid= -p "$a" | tr -d ' ')
+          if ! printf '%s\n' "$wins" | grep -qx "$pp"; then
+            logger -t aerc-open-message -- "stopping windowless aerc $a (parent $pp)"
+            kill "$a" 2>/dev/null || true
+          fi
+        done
+        for _ in $(seq 1 10); do pgrep -x .aerc-wrapped >/dev/null || break; sleep 0.5; done
+        pgrep -x .aerc-wrapped >/dev/null || rm -f "$sock"
+      fi
+      omarchy-launch-or-focus-tui aerc >/dev/null 2>&1 || true
+    '';
+  };
   carillonArrival = pkgs.writeShellApplication {
     name = "carillon-arrival";
     runtimeInputs = [ pkgs.notmuch pkgs.himalaya pkgs.jq pkgs.libnotify pkgs.gnugrep pkgs.coreutils ];
@@ -50,7 +81,12 @@ let
       printf 'arrival [%s] from %s id=%s notify=%s\n' "$acct" "''${sender:-?}" "''${id:-?}" "''${reason:-no}"
       if [ -n "$reason" ]; then
         label=Work; [ "$acct" = personal ] && label=Personal
-        notify-send -a carillon "$label: ''${sender:-?}" "''${subject:-}" || true
+        # Click opens the message in aerc (aerc-open-message). Backgrounded:
+        # --wait blocks until the popup is clicked, dismissed or expires.
+        (
+          act=$(notify-send -a carillon --action=default=Open --wait "$label: ''${sender:-?}" "''${subject:-}" 2>/dev/null || true)
+          if [ "$act" = default ]; then ${lib.getExe aercOpenMessage} "$acct" "''${id:-}" >/dev/null 2>&1 || true; fi
+        ) </dev/null >/dev/null 2>&1 &
       fi
     '';
   };
