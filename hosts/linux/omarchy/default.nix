@@ -4029,7 +4029,12 @@ in
     Patterns * "![Gmail]/All Mail" "![Gmail]/Important" "![Gmail]/Starred"
     # Pull everything; push only flag changes (see the note above).
     Sync Pull PushFlags
-    Expunge None
+    # Expunge Near on personal only (2026-11-24): Gmail's own IMAP enumerates
+    # completely, so a message gone from INBOX upstream (archived) is really
+    # gone, and its local copy is deleted instead of lingering with the T flag,
+    # which notmuch ignores and aerc kept showing. Work stays Expunge None (the
+    # mail-bridge partial-enumeration risk above).
+    Expunge Near
     Remove None
     Create Near
     CopyArrivalDate yes
