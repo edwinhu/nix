@@ -62,11 +62,13 @@ def envelopes(account, mailbox):
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
-    if out.returncode != 0:
+    # himalaya 3 exits 3 when some messages could not be listed: the rest are
+    # still in "envelopes" (the failures in "errors"), so keep them.
+    if out.returncode not in (0, 3):
         return []
     try:
-        # v2 wraps the list in an object; an error is reported as {"error": ...}
-        # with exit 0 in some paths, and .get returns [] for that too.
+        # The list is wrapped in an object; a failure object has no
+        # "envelopes", and .get returns [] for that too.
         return json.loads(out.stdout).get("envelopes") or []
     except (json.JSONDecodeError, AttributeError):
         return []

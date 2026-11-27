@@ -2,11 +2,11 @@
 
 callPackage ./pimalaya-release.nix {
   pname = "himalaya";
-  version = "2.2.1";
+  version = "3.0.0";
   hashes = {
-    aarch64-darwin = "sha256-pdl6H3u8pF5Yvd3j+fFzJfYUyc1tXxf6vzjdywMIaas=";
-    aarch64-linux = "sha256-HcIcPdbZSJKeIuXK5JudCzsw/4j6/UST/URgxiUunZA=";
-    x86_64-darwin = "sha256-JOImvGvM/q3IlgiVP/wPy0ZiPR1M1GiXNMus4kPMjS4=";
-    x86_64-linux = "sha256-XFuickwWL4LQoMcbbAMiTtRPi+97FKzl2gY1068mZaA=";
+    aarch64-darwin = "sha256-lmjoJMfVGM4NtPAaEKovao1sYxsDpK0gxKuljxnYXMs=";
+    aarch64-linux = "sha256-IEW7YQ+MaCmGal+J9eDpFgbDYSxmUz/5PH7rvzbBgV8=";
+    x86_64-darwin = "sha256-HiVUK1c9IwcrA88khp7PRNqtM+1YE/j9TW+MqQXjyII=";
+    x86_64-linux = "sha256-UIUUQIRl8DV4s20sV+etW7z9AjGTkx11JKOjZmSiEos=";
   };
 }

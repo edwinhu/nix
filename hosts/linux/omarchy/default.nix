@@ -49,7 +49,7 @@ let
     runtimeInputs = [ pkgs.notmuch pkgs.himalaya pkgs.jq pkgs.libnotify pkgs.gnugrep pkgs.coreutils ];
     text = ''
       acct=$1
-      addr=''${sender_address:-}
+      addr=''${senderAddress:-''${sender_address:-}}
       if [ -z "$addr" ]; then
         addr=$(printf '%s' "''${sender:-}" | grep -oE '[^<> "]+@[^<> "]+' | tail -n1 || true)
       fi
@@ -68,7 +68,7 @@ let
           if [ -z "$reason" ] && [ -n "''${id:-}" ]; then
             if [ "$acct" = personal ]; then
               labels=$(himalaya gmail messages get -a personal --format minimal --json "$id" 2>/dev/null \
-                | jq -r '.["label-ids"] // [] | join(",")' || true)
+                | jq -r '(.labelIds // .["label-ids"] // []) | join(",")' || true)
               case ",$labels," in *,IMPORTANT,*) reason="important" ;; *,STARRED,*) reason="starred" ;; esac
             else
               meta=$(himalaya msgraph message get -a work --json "$id" 2>/dev/null \
@@ -88,6 +88,20 @@ let
           if [ "$act" = default ]; then ${lib.getExe aercOpenMessage} "$acct" "''${id:-}" >/dev/null 2>&1 || true; fi
         ) </dev/null >/dev/null 2>&1 &
       fi
+    '';
+  };
+
+  # carillon's pimdir.hooks.on-alarm-trigger: an Outlook reminder (a VALARM in
+  # the neverest store) reaching its trigger. Critical from app "notify-send"
+  # is the one combination omarchy-shell shows through Do Not Disturb, and a
+  # critical toast stays up until dismissed.
+  carillonMeetingAlarm = pkgs.writeShellApplication {
+    name = "carillon-meeting-alarm";
+    runtimeInputs = [ pkgs.libnotify pkgs.coreutils ];
+    text = ''
+      when=$(date -d "''${at:-}" '+%-I:%M %p' 2>/dev/null || printf '%s' "''${at:-}")
+      notify-send -u critical "''${summary:-Meeting} at $when" "Reminder (''${kind:-event})"
+      printf 'alarm %s at %s uid=%s\n' "''${summary:-?}" "''${at:-?}" "''${uid:-?}"
     '';
   };
 
@@ -3873,12 +3887,13 @@ in
       # listing and reading do not cost a round trip to Graph or Gmail.
       #
       # `maildir.root` — the key is `root`, not `root-dir`; the backend walks
-      # this directory recursively and takes each folder's leaf name, so the
-      # INBOX subdirectory mbsync writes shows up as "INBOX".
+      # this directory recursively and (himalaya 3) names each folder by its
+      # path relative to the root, so the INBOX subdirectory mbsync writes
+      # shows up as "INBOX" and Gmail's as "[Gmail]/Sent Mail".
       # `mailbox.alias.*` — without at least `inbox`, every command that takes a
       # folder fails with "Mailbox is required" unless `-m` is passed. The
-      # values are the folder leaf names the maildir backend reports, which for
-      # work are the Graph display names mbsync wrote verbatim.
+      # values are those relative paths; for work they are the top-level Graph
+      # display names mbsync wrote verbatim.
       [accounts.work-local]
       maildir.root = "/home/eh/areas/mail/work"
       mailbox.alias.inbox = "INBOX"
@@ -3886,14 +3901,14 @@ in
       mailbox.alias.drafts = "Drafts"
       mailbox.alias.trash = "Deleted Items"
 
-      # Gmail's leaf names under SubFolders Verbatim: [Gmail]/Sent Mail and
-      # friends collapse to their last path component.
+      # Gmail's folders sit under [Gmail]/ (SubFolders Verbatim), and himalaya 3
+      # names them by that full relative path.
       [accounts.personal-local]
       maildir.root = "/home/eh/areas/mail/personal"
       mailbox.alias.inbox = "INBOX"
-      mailbox.alias.sent = "Sent Mail"
-      mailbox.alias.drafts = "Drafts"
-      mailbox.alias.trash = "Trash"
+      mailbox.alias.sent = "[Gmail]/Sent Mail"
+      mailbox.alias.drafts = "[Gmail]/Drafts"
+      mailbox.alias.trash = "[Gmail]/Trash"
 
     '';
   };
@@ -4145,7 +4160,7 @@ in
       # world-readable.
       #
       # Bootstrap (one time):
-      #   ortie -a google auth get      # opens a browser; approve as eddyhu@gmail.com
+      #   ortie -a google auth get      # prints a link (ortie 3 opens no browser); open it, approve as eddyhu@gmail.com
       [accounts.google]
       grant = "authorization-code"
       # client-id must be a literal — ortie accepts `.command` on the secret but
@@ -4190,6 +4205,9 @@ in
         # recipient's address from the personal address book. Read-only on
         # purpose: nothing here writes contacts.
         "https://www.googleapis.com/auth/contacts.readonly",
+        # calendar.readonly: neverest's gcal source, one-way, so carillon can
+        # fire reminders for the personal calendar. Nothing here writes events.
+        "https://www.googleapis.com/auth/calendar.readonly",
       ]
       auto-refresh = true
 
@@ -4225,13 +4243,53 @@ in
       gmail.mailbox = "INBOX"
       gmail.auth.token.command = ["${lib.getExe pkgs.ortie}", "-a", "google", "token", "show"]
       gmail.watch.poll.interval = 60
-      gmail.hook.on-message-added.cmd = ["${lib.getExe carillonArrival}", "personal"]
+      gmail.hooks.on-message-add.command = ["${lib.getExe carillonArrival}", "personal"]
 
       [accounts.work]
       msgraph.mailbox = "inbox"
       msgraph.auth.token.command = ["${lib.getExe pkgs.ortie}", "-a", "msgraph", "token", "show"]
       msgraph.watch.poll.interval = 60
-      msgraph.hook.on-message-added.cmd = ["${lib.getExe carillonArrival}", "work"]
+      msgraph.hooks.on-message-add.command = ["${lib.getExe carillonArrival}", "work"]
+
+      # Meeting reminders: the work Outlook calendar as neverest-calendar syncs
+      # it into the pimdir store (Graph has no alarm hook of its own).
+      [accounts.calendar]
+      pimdir.root = "${config.home.homeDirectory}/.local/state/neverest"
+      pimdir.calendar = "work/msgraph-calendar/AQMkAGQ3YjA1Zjk1LWMxNjgtNGQ2ZS05ZjhmLTE1OWVjMTJkNGMwZQBGAAADPx_lOwz_O0i0dG3DRGlSnAcAXIqdBgk1EkKJ_kY4ZzlqaQAAAgEGAAAAXIqdBgk1EkKJ_kY4ZzlqaQAAAku2AAAA"
+      pimdir.account = "work"
+      pimdir.watch.poll.interval = 30
+      pimdir.hooks.on-alarm-trigger.command = ["${lib.getExe carillonMeetingAlarm}"]
+
+      [accounts.personal-calendar]
+      pimdir.root = "${config.home.homeDirectory}/.local/state/neverest"
+      pimdir.calendar = "personal/gcal/eddyhu@gmail.com"
+      pimdir.account = "personal"
+      pimdir.watch.poll.interval = 30
+      pimdir.hooks.on-alarm-trigger.command = ["${lib.getExe carillonMeetingAlarm}"]
+    '';
+  };
+
+  # neverest: calendar-only, one-way sync of the work Outlook calendar into the
+  # pimdir store, so carillon can fire its reminders. one-way: the store never
+  # writes back to Outlook. Mail stays on mbsync; aerc cannot read pimdir.
+  xdg.configFile."neverest/config.toml" = {
+    force = true;
+    text = ''
+      [accounts.work]
+      one-way = true
+      msgraph.user-id = "me"
+      msgraph.auth.token.command = ["${lib.getExe pkgs.ortie}", "-a", "msgraph", "token", "show"]
+      msgraph.mail = false
+      msgraph.contact = false
+      msgraph.calendar = true
+
+      # The Gmail calendar alone (Family, Natalie and rjj6 are left out).
+      # calendar.readonly is enough for one-way. Most of its events carry no
+      # reminder (Google's default list is empty); only ones Eddy sets fire.
+      [accounts.personal]
+      one-way = true
+      gcal.auth.token.command = ["${lib.getExe pkgs.ortie}", "-a", "google", "token", "show"]
+      gcal.collection.filter.include = ["eddyhu@gmail.com"]
     '';
   };
 
@@ -4895,6 +4953,18 @@ in
     # restated; the module's token Environment merges with this list.
     { mail-bridge-gmail-push-personal.Service.Environment =
         config.systemd.user.services.mbsync-pull.Service.Environment; }
+    { neverest-calendar = {
+      Unit = {
+        Description = "neverest — one-way sync of the work and Gmail calendars into the pimdir store (carillon reminders)";
+        After = [ "network-online.target" ];
+        Wants = [ "network-online.target" ];
+        X-SwitchMethod = "keep-old";
+      };
+      Service = {
+        Type = "oneshot";
+        ExecStart = "${lib.getExe pkgs.neverest} sync --init";
+      };
+    }; }
     { mbsync-pull = {
       Unit = {
         Description = "mbsync — pull both mailboxes into ~/areas/mail, push flag changes";
@@ -5103,6 +5173,17 @@ in
 
   # Timers for the Claude scheduled routines (see claudeRoutines).
   systemd.user.timers = lib.mkMerge [
+    # 5min: a meeting added or moved shows up in the store, and so in
+    # carillon's alarm queue, within one tick.
+    { neverest-calendar = {
+      Unit.Description = "Sync the work calendar for meeting reminders (every 5min)";
+      Timer = {
+        OnStartupSec = "1min";
+        OnUnitActiveSec = "5min";
+        Persistent = false;
+      };
+      Install.WantedBy = [ "timers.target" ];
+    }; }
     { beeper-stop2end = {
       Unit.Description = "Check for Stop2End campaign texts (every 5min)";
       Timer = {

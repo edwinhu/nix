@@ -457,11 +457,11 @@
     "mail-bridge-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1794929501,
-        "narHash": "sha256-vsiiSmIIC7lAIcy6SeU1PdMD2RDTA9C4wcqomGO6+HU=",
+        "lastModified": 1795789910,
+        "narHash": "sha256-jt8AmYfaRXmnY9rUKtQmxw5/oGi+stQvn1SxmFXOP2U=",
         "ref": "refs/heads/main",
-        "rev": "afcdea07d771ca861b37f0334eea7279bd06934f",
-        "revCount": 141,
+        "rev": "71f4450f8ca30162d7b2c10e1ffed974e8db6206",
+        "revCount": 142,
         "type": "git",
         "url": "ssh://git@github.com/edwinhu/mail-bridge.git"
       },

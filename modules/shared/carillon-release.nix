@@ -2,11 +2,11 @@
 
 callPackage ./pimalaya-release.nix {
   pname = "carillon";
-  version = "0.2.0";
+  version = "1.0.0";
   hashes = {
-    aarch64-darwin = "sha256-pSztrGGyJXav4i2JcMJKM20FWGfPfXQSFWzblies8r8=";
-    aarch64-linux = "sha256-Faxu4t9G0Y320s5ON4LjSxczzHTHL8MrC8FN7KD6634=";
-    x86_64-darwin = "sha256-/Xm/aMdsjuyH4T20JnXI0UsrFTeuyO2m11Wklf7s/C8=";
-    x86_64-linux = "sha256-pO3qf9x586BGG0owFLMfaNbs380cZAr+96aUhwCz1sU=";
+    aarch64-darwin = "sha256-NOHQRsKOA85jV3C2Ej5oMDOG0z0nzA/kAE/KgN6SxPc=";
+    aarch64-linux = "sha256-LZg5T1fPmVnJigQfOqOkmSigrEksER7v+Bmbk/fSZu0=";
+    x86_64-darwin = "sha256-NplOSgS1KRgCF2xpI2hDGfVzXis60SKntAFkpwTCsT4=";
+    x86_64-linux = "sha256-mHj09Y8PGjAKnrKEW8jU6F5btLHwq8hCynCDFl3g1Z8=";
   };
 }
