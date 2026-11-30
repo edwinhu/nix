@@ -91,6 +91,98 @@ let
     '';
   };
 
+  # neverest-mail-sync.service: one incremental two-way neverest pass per
+  # account into the mail store the mail-bridge-pimdir-* listeners serve, then
+  # a classify refresh of that account's views. Never --init.
+  # `neverest-mail-sync [work|personal]`: no argument syncs both (the timer);
+  # neverest-mail-sync@<acct> is the push paths' per-account run.
+  neverestMailStore = "${config.home.homeDirectory}/.local/state/neverest-mail";
+  mailBridgePimdirDb = acct: "${config.home.homeDirectory}/.local/state/mail-bridge-pimdir/uidmap-${acct}.db";
+  neverestMailSync = pkgs.writeShellScript "neverest-mail-sync" ''
+    set -u
+    # classify brokers its tokens through these (work: Graph, personal: Gmail).
+    export MAIL_BRIDGE_TOKEN_CMD="${lib.getExe pkgs.ortie} -a msgraph token show"
+    export MAIL_BRIDGE_GMAIL_TOKEN_CMD="${lib.getExe pkgs.ortie} -a google token show"
+    cfg=${config.xdg.configHome}/neverest/mail.toml
+    rt=''${XDG_RUNTIME_DIR:?}
+    flock=${pkgs.util-linux}/bin/flock
+
+    # A request is a want-<acct> marker, written BEFORE trying the lock. The
+    # holder releases the lock and only then looks for markers, so a request
+    # that lost the race is either seen by the holder or takes the lock itself.
+    for a in ''${1:-work personal}; do
+      case "$a" in work|personal) : > "$rt/neverest-mail-sync.want-$a" ;; *) echo "unknown account: $a" >&2; exit 2 ;; esac
+    done
+    exec 9>"$rt/neverest-mail-sync.lock"
+    if ! $flock -n 9; then echo "skip: lock held; ''${1:-work personal} queued for the holder"; exit 0; fi
+
+    failed=0
+    for round in 1 2 3; do
+      # Skips leave the markers, so the next run serves them.
+      # The weekday morning briefing (duet-inputs-morning.timer, Mon-Fri 07:45,
+      # runs 1.5-4.5 min; Persistent, so it can also start late) reads both inboxes.
+      dow=$(${pkgs.coreutils}/bin/date +%u); hm=$(${pkgs.coreutils}/bin/date +%H%M)
+      if (( dow <= 5 && 10#$hm >= 740 && 10#$hm < 755 )); then echo "skip: 07:40-07:55 weekday morning-briefing window"; exit "$failed"; fi
+      st=$(/usr/bin/systemctl --user show -p ActiveState --value duet-inputs-morning.service 2>/dev/null || true)
+      if [[ $st == activating || $st == active ]]; then echo "skip: morning briefing (duet-inputs-morning) is running"; exit "$failed"; fi
+      # -o cat drops the timestamp and [pid], which would otherwise match 403/429.
+      n=$(/usr/bin/journalctl --user -u carillon --since -15min --no-pager -o cat 2>/dev/null \
+        | ${pkgs.gnugrep}/bin/grep -ciE 'rate.?limit|403|quota|429' || true)
+      if (( ''${n:-0} > 0 )); then echo "skip: carillon logged $n quota/rate-limit lines in the last 15 min"; exit "$failed"; fi
+
+      accts=""
+      for a in work personal; do
+        if [[ -e $rt/neverest-mail-sync.want-$a ]]; then rm -f "$rt/neverest-mail-sync.want-$a"; accts="$accts $a"; fi
+      done
+      [[ -n $accts ]] || break
+      (( round == 1 )) || echo "round $round for$accts: requested while the lock was held"
+      for acct in $accts; do
+        ${pkgs.coreutils}/bin/timeout 1200 ${lib.getExe pkgs.neverest} -c "$cfg" sync -a "$acct"
+        rc=$?
+        if (( rc != 0 )); then echo "neverest sync $acct failed rc=$rc" >&2; failed=1; fi
+        # A classify failure never fails the run or skips the other account.
+        ${pkgs.coreutils}/bin/timeout 300 ${pkgs.mail-bridge-pimdir}/bin/mail-bridge classify \
+          --account "$acct" --pimdir ${neverestMailStore} --db "${config.home.homeDirectory}/.local/state/mail-bridge-pimdir/uidmap-$acct.db"
+        echo "classify $acct rc=$?"
+      done
+      $flock -u 9
+      # Not compgen: the store's non-interactive bash lacks it.
+      wants=("$rt"/neverest-mail-sync.want-*); [[ -e ''${wants[0]} ]] || break
+      $flock -n 9 || { echo "another run took the lock; it serves the queued requests"; break; }
+    done
+    exit "$failed"
+  '';
+
+  # The push paths' refresh commands. mail-bridge splits a --refresh-command
+  # on whitespace and spawns it without a shell, so the pimdir kick lives in a
+  # wrapper script: the mbsync pull runs exactly as before and its exit code is
+  # what the receiver sees; the pimdir sync is queued (marker) and started
+  # without waiting.
+  mbsyncPushRefresh = {
+    work =
+      "${pkgs.python3}/bin/python3 ${./files/mbsync-guarded.py} "
+      + "${pkgs.isync}/bin/mbsync /home/eh/.mbsyncrc ${pkgs.notmuch}/bin/notmuch work:INBOX --wait 360 "
+      # --tagger takes all remaining argv: this string is whitespace-split with no shell, so no quotes.
+      + "--tagger ${pkgs.python3}/bin/python3 ${./files/notmuch-tag-bridge.py}";
+    personal =
+      "${pkgs.python3}/bin/python3 ${./files/mbsync-guarded.py} "
+      + "${pkgs.isync}/bin/mbsync /home/eh/.mbsyncrc ${pkgs.notmuch}/bin/notmuch personal --wait 360";
+  };
+  pushRefreshWithPimdir = acct: pkgs.writeShellScript "push-refresh-${acct}" ''
+    ${mbsyncPushRefresh.${acct}}
+    rc=$?
+    rt=''${XDG_RUNTIME_DIR:-/run/user/$(${pkgs.coreutils}/bin/id -u)}
+    # The marker covers a push landing while neverest-mail-sync@${acct} is
+    # already running, when `start` is a no-op.
+    : > "$rt/neverest-mail-sync.want-${acct}"
+    if /usr/bin/systemctl --user start --no-block neverest-mail-sync@${acct}.service; then
+      echo "push: mbsync rc=$rc; started neverest-mail-sync@${acct}" | /usr/bin/systemd-cat -t neverest-push-${acct}
+    else
+      echo "push: could not start neverest-mail-sync@${acct}" | /usr/bin/systemd-cat -t neverest-push-${acct} -p warning
+    fi
+    exit "$rc"
+  '';
+
   # carillon's pimdir.hooks.on-alarm-trigger: an Outlook reminder (a VALARM in
   # the neverest store) reaching its trigger. Critical from app "notify-send"
   # is the one combination omarchy-shell shows through Do Not Disturb, and a
@@ -1266,7 +1358,8 @@ exit 0
         -o display.columns="$COLS" \
         -o display.pixels-per-column=7 \
         -o display.color-mode=true-color \
-        -o display.minimum-contrast=-1 \
+        -o 'display.default-background-color="#1e1e2e"' \
+        -o 'display.default-foreground-color="#cdd6f4"' \
         -o buffer.images=false \
         -c 'img{display:none!important}' \
         -I UTF-8 -O UTF-8 "$DIR/index.html"
@@ -1380,9 +1473,11 @@ exit 0
     #   display.minimum-contrast=-1 22493 / 463 / 0 / 152
     #   buffer.images=true          42899 /1172 / 0 / 250
     #
-    # minimum-contrast=-1 is the one that matters for fidelity: chawan
-    # otherwise OVERRIDES the mail's colours to keep text readable, and -1 is
-    # "use exactly what the CSS says".
+    # minimum-contrast is left at chawan's default, NOT -1 (exact CSS colours):
+    # mail that sets color:#000 on no background was black on this dark
+    # terminal. The default background/foreground are set to the Mocha
+    # terminal's so the contrast check measures against the real background;
+    # boxes that paint their own background keep their colours.
     #
     # NO LINK MARKERS. mark-links inserts [4], [5] INLINE, mid-sentence --
     # "VIDEO: GET OUT OF JAIL [4]", "Episcopal Church) [5]MORE >" -- which is
@@ -2331,11 +2426,8 @@ in
       # queues it behind an in-flight Work pull instead of skipping. Spawned
       # directly, no shell. The guard also runs `notmuch new` under the lock the
       # taggers wait on -- without it this refresh left renames unindexed.
-      refreshCommand =
-        "${pkgs.python3}/bin/python3 ${./files/mbsync-guarded.py} "
-        + "${pkgs.isync}/bin/mbsync /home/eh/.mbsyncrc ${pkgs.notmuch}/bin/notmuch work:INBOX --wait 360 "
-        # --tagger takes all remaining argv: this string is whitespace-split with no shell, so no quotes.
-        + "--tagger ${pkgs.python3}/bin/python3 ${./files/notmuch-tag-bridge.py}";
+      # mbsyncPushRefresh.work, then a non-blocking start of neverest-mail-sync@work.
+      refreshCommand = "${pushRefreshWithPimdir "work"}";
     };
     # Receiver-only: mbsync reads imap.gmail.com directly, so there is no bridge,
     # port or budget here -- just the Pub/Sub subscriber. It pulls (no public
@@ -2349,9 +2441,8 @@ in
       gmailPushEnabled = true;
       gmailPushSubscription = "projects/eddyhu-gws-cli/subscriptions/gmail-push-mail-bridge";
       gmailPushTopic = "projects/eddyhu-gws-cli/topics/gmail-push";
-      refreshCommand =
-        "${pkgs.python3}/bin/python3 ${./files/mbsync-guarded.py} "
-        + "${pkgs.isync}/bin/mbsync /home/eh/.mbsyncrc ${pkgs.notmuch}/bin/notmuch personal --wait 360";
+      # mbsyncPushRefresh.personal, then a non-blocking start of neverest-mail-sync@personal.
+      refreshCommand = "${pushRefreshWithPimdir "personal"}";
     };
   };
 
@@ -3120,6 +3211,7 @@ in
   xdg.configFile."notmuch/default/config".text = ''
     [database]
     path=/home/eh/areas/mail
+    hook_dir=/home/eh/.config/notmuch/default/hooks
     [user]
     name=Edwin Hu
     primary_email=ehu@law.virginia.edu
@@ -3132,6 +3224,18 @@ in
     [maildir]
     synchronize_flags=true
   '';
+  # Drafts created through the Gmail API or Graph sync down with no Draft flag,
+  # and aerc's notmuch backend only recalls a message tagged `draft` (else it
+  # demands `:recall -f`, which leaves the original behind and sends twice).
+  # post-new runs after every `notmuch new`, whichever pull triggered it.
+  xdg.configFile."notmuch/default/hooks/post-new" = {
+    executable = true;
+    text = ''
+      #!/bin/sh
+      exec ${pkgs.notmuch}/bin/notmuch tag +draft -- \
+        '(folder:"personal/[Gmail]/Drafts" or folder:"work/Drafts") and not tag:draft'
+    '';
+  };
 
   xdg.configFile."aerc/accounts.conf" =
   let
@@ -3162,16 +3266,73 @@ in
     checkMail = acct:
       "${pkgs.coreutils}/bin/env "
       + lib.escapeShellArgs config.systemd.user.services.mbsync-pull.Service.Environment + " "
-      + lib.replaceStrings [ "flock -n -E 0 " ] [ "flock -w 60 " ]
-          config.services.mail-bridge.accounts.${acct}.refreshCommand;
+      + lib.replaceStrings [ "flock -n -E 0 " ] [ "flock -w 60 " ] mbsyncPushRefresh.${acct};
+    # Shared by each account's pimdir and notmuch sections.
+    personalFrom = "Edwin Hu <eddyhu@gmail.com>";
+    personalOutgoing = "${lib.getExe pkgs.mail-bridge} sendmail --provider gmail --account eddyhu@gmail.com";
+    workFrom = "Edwin Hu <ehu@law.virginia.edu>";
+    workOutgoing = "${lib.getExe pkgs.mail-bridge} sendmail --account ehu@law.virginia.edu";
+    pimdirCheckMail = "/usr/bin/systemctl --user start neverest-mail-sync.service";
+    # aerc has no per-account hide key, so the mbsync/notmuch fallback tabs are
+    # left out of accounts.conf unless this is true. mbsync and notmuch keep
+    # running either way.
+    showNotmuch = false;
   in {
     force = true;
     text = ''
-      # Personal FIRST: aerc builds its account tabs in the order the
-      # sections appear here, and personal is the one opened by reflex.
-      # There is no ordering key -- file order IS the tab order.
+      # Tab order is file order (aerc has no ordering key): Personal, Work, then
+      # the two notmuch fallbacks when showNotmuch is set.
+      #
+      # [Personal] and [Work] read the neverest mail store over IMAP, served by
+      # mail-bridge-pimdir-{personal,work} on 1147/1146 with the views of the old
+      # IMAP vocabulary (Important/Primary/..., Focused/Other/...). Seen, flagged,
+      # move and expunge (as a move to Trash; in Drafts, a draft delete) are
+      # queued in the store and pushed by neverest-mail-sync every 10 min;
+      # check-mail-cmd runs it now. Postpone APPENDs into Drafts as a queued
+      # draft, shown at once.
+      # [Personal-notmuch] and [Work-notmuch] are the mbsync/notmuch setup they
+      # replace, kept side by side as a fallback.
       [Personal]
-      from              = Edwin Hu <eddyhu@gmail.com>
+      source            = imap+insecure://mail:x@127.0.0.1:1147
+      from              = ${personalFrom}
+      outgoing          = ${personalOutgoing}
+      # Gmail and Graph file the sent copy themselves; pimdir takes APPEND only
+      # into Drafts.
+      copy-to           =
+      postpone          = Drafts
+      default           = Important
+      # The sidebar of [Personal-notmuch], in its order. The store's raw
+      # collections (DRAFT, SPAM, TRASH, labels) stay reachable by :cf.
+      folders           = Important,Primary,Updates,Promotions,Social,Drafts,Sent,Archive
+      folders-sort      = Important,Primary,Updates,Promotions,Social,Drafts,Sent,Archive
+      check-mail        = 5m
+      # Off: aerc serves a cached header as \Seen until a debounced FLAGS fetch
+      # corrects it (worker/imap/cache.go), and a session where that fetch was
+      # lost showed all of Work as read. Headers come from local disk anyway.
+      cache-headers     = false
+      check-mail-cmd    = ${pimdirCheckMail}
+      check-mail-timeout = 90s
+
+      [Work]
+      source            = imap+insecure://mail:x@127.0.0.1:1146
+      from              = ${workFrom}
+      outgoing          = ${workOutgoing}
+      # See [Personal].
+      copy-to           =
+      postpone          = Drafts
+      default           = Focused
+      # The sidebar of [Work-notmuch], in its order, plus the pimdir-only
+      # Invoice/Marketing/Pitch views after News.
+      folders           = Focused,Other,Respond,Waiting,Meeting,News,Invoice,Marketing,Pitch,Drafts,Sent,Archive
+      folders-sort      = Focused,Other,Respond,Waiting,Meeting,News,Invoice,Marketing,Pitch,Drafts,Sent,Archive
+      check-mail        = 5m
+      cache-headers     = false
+      check-mail-cmd    = ${pimdirCheckMail}
+      check-mail-timeout = 90s
+    '' + lib.optionalString showNotmuch ''
+
+      [Personal-notmuch]
+      from              = ${personalFrom}
       # Local maildir filled by the mbsync user timer (every 5 min). Plain
       # `maildir://`, not `maildirpp://`: mbsync wrote these with
       # `SubFolders Verbatim`, so the layout is nested directories rather than
@@ -3221,7 +3382,7 @@ in
       # the account does not own). Harmless -- Gmail files the Sent copy itself
       # and threads on its own id -- but it is why the send probe reports that
       # header rather than asserting it.
-      outgoing          = ${lib.getExe pkgs.mail-bridge} sendmail --provider gmail --account eddyhu@gmail.com
+      outgoing          = ${personalOutgoing}
       # `default` must name a row in the QUERY MAP. There is no INBOX row any
       # more -- the category rows are slices of it -- and aerc opens onto
       # nothing if this names a view that does not exist.
@@ -3234,20 +3395,20 @@ in
       check-mail-cmd = ${checkMail "personal"}
       check-mail-timeout = 90s
 
-      [Work]
-      from          = Edwin Hu <ehu@law.virginia.edu>
-      # Same story as Personal: read from the local maildir, send through the
+      [Work-notmuch]
+      from          = ${workFrom}
+      # Same story as Personal-notmuch: read from the local maildir, send through the
       # bridge. The shim spends the Graph token ortie brokers; the UVA tenant
       # grants no SMTP.
       source        = notmuch://
       query-map     = /home/eh/.config/aerc/queries-work
-      # See [Personal]: hides the directory rows without disabling the maildir
+      # See [Personal-notmuch]: hides the directory rows without disabling the maildir
       # commands.
       folders-exclude = ~^(work|personal)/
-      # See [Personal]: without this the sidebar is alphabetical.
+      # See [Personal-notmuch]: without this the sidebar is alphabetical.
       enable-folders-sort = false
-      outgoing      = ${lib.getExe pkgs.mail-bridge} sendmail --account ehu@law.virginia.edu
-      # See [Personal]: names a query-map row, not a folder.
+      outgoing      = ${workOutgoing}
+      # See [Personal-notmuch]: names a query-map row, not a folder.
       default       = Focused
       # Manual only: push and the 5-min timer do the rest, so no `check-mail`
       # interval. Timeout covers a 60 s lock wait plus the pull itself.
@@ -3537,7 +3698,7 @@ in
       # of the message list, not of threading; threading adds only an in-memory
       # JWZ pass, measured at 0.23ms over 991 uids on Work and 6-8ms over 5474
       # on Personal, debounced by client-threads-delay (50ms). cache-headers is
-      # true on both accounts, so each message's headers are a one-time cost.
+      # off (see accounts.conf): the headers come from local disk over loopback.
       #
       # The real trade is that threads assemble PROGRESSIVELY: a message whose
       # header hasn't been fetched yet shows as its own row until it merges, so
@@ -4271,7 +4432,8 @@ in
 
   # neverest: calendar-only, one-way sync of the work Outlook calendar into the
   # pimdir store, so carillon can fire its reminders. one-way: the store never
-  # writes back to Outlook. Mail stays on mbsync; aerc cannot read pimdir.
+  # writes back to Outlook. Mail has its own config and store
+  # (neverest/mail.toml below), which aerc reads through mail-bridge-pimdir.
   xdg.configFile."neverest/config.toml" = {
     force = true;
     text = ''
@@ -4290,6 +4452,33 @@ in
       one-way = true
       gcal.auth.token.command = ["${lib.getExe pkgs.ortie}", "-a", "google", "token", "show"]
       gcal.collection.filter.include = ["eddyhu@gmail.com"]
+    '';
+  };
+
+  # neverest MAIL: both accounts TWO-WAY (no `one-way` key; it defaults to
+  # false) into their own store, served to aerc by mail-bridge-pimdir-{work,
+  # personal} on 1146/1147. Two-way is what pushes the bridge's queued writes
+  # (seen, flagged, move, expunge-as-move) to Gmail and Graph. Synced by
+  # neverest-mail-sync.timer with `-c` this file, so the calendar config above
+  # and its store are untouched.
+  xdg.configFile."neverest/mail.toml" = {
+    force = true;
+    text = ''
+      [accounts.personal]
+      mail.filter.since = "5y"
+      store.root = "${neverestMailStore}"
+      gmail.user-id = "me"
+      gmail.auth.token.command = ["${lib.getExe pkgs.ortie}", "-a", "google", "token", "show"]
+      gmail.units-per-minute = 1000
+      gmail.batch-size = 3
+
+      [accounts.work]
+      store.root = "${neverestMailStore}"
+      msgraph.user-id = "me"
+      msgraph.auth.token.command = ["${lib.getExe pkgs.ortie}", "-a", "msgraph", "token", "show"]
+      msgraph.mail = true
+      msgraph.contact = false
+      msgraph.calendar = false
     '';
   };
 
@@ -4965,6 +5154,58 @@ in
         ExecStart = "${lib.getExe pkgs.neverest} sync --init";
       };
     }; }
+    # mail-bridge-pimdir-{work,personal}: the default aerc tabs. Loopback IMAP
+    # over the neverest mail store, writes queued into the store for
+    # neverest-mail-sync to push. No token: the provider touches only the
+    # store and neverest does the network side. StateDirectory makes the
+    # UID-map directory.
+    (lib.mkMerge (lib.mapAttrsToList (acct: port: {
+      "mail-bridge-pimdir-${acct}" = {
+        Unit = {
+          Description = "mail-bridge pimdir IMAP for ${acct} (127.0.0.1:${toString port})";
+          After = [ "network-online.target" ];
+          Wants = [ "network-online.target" ];
+        };
+        Service = {
+          Type = "simple";
+          StateDirectory = "mail-bridge-pimdir";
+          ExecStart = "${pkgs.mail-bridge-pimdir}/bin/mail-bridge imapd --provider pimdir "
+            + "--pimdir ${neverestMailStore} --account ${acct} --port ${toString port} "
+            + "--db ${mailBridgePimdirDb acct} "
+            + "--views ${pkgs.mail-bridge-pimdir}/share/mail-bridge/views/${acct}.json "
+            + "--pimdir-writes seen,flagged,move,expunge,append";
+          Restart = "on-failure";
+          RestartSec = 10;
+        };
+        Install.WantedBy = [ "default.target" ];
+      };
+    }) { work = 1146; personal = 1147; }))
+    { neverest-mail-sync = {
+      Unit = {
+        Description = "neverest — two-way mail sync into the store mail-bridge-pimdir serves";
+        After = [ "network-online.target" ];
+        Wants = [ "network-online.target" ];
+        X-SwitchMethod = "keep-old";
+      };
+      Service = {
+        Type = "oneshot";
+        ExecStart = "${neverestMailSync}";
+      };
+    }; }
+    # One account, started by that account's push path (pushRefreshWithPimdir).
+    # Same script, so same lock: concurrent runs coalesce through its markers.
+    { "neverest-mail-sync@" = {
+      Unit = {
+        Description = "neverest — two-way mail sync of %i into the store mail-bridge-pimdir serves (push)";
+        After = [ "network-online.target" ];
+        Wants = [ "network-online.target" ];
+        X-SwitchMethod = "keep-old";
+      };
+      Service = {
+        Type = "oneshot";
+        ExecStart = "${neverestMailSync} %i";
+      };
+    }; }
     { mbsync-pull = {
       Unit = {
         Description = "mbsync — pull both mailboxes into ~/areas/mail, push flag changes";
@@ -4973,6 +5214,10 @@ in
         # `Requires`: one channel being unreachable should not cancel the other.
         After = [ "network-online.target" "mail-bridge.service" ];
         Wants = [ "network-online.target" "mail-bridge.service" ];
+        # A switch must not stop a pull mid-run or wait on it: sd-switch's
+        # 120 s job wait is shorter than a pull, so a restart fails the
+        # activation. The next timer tick runs the new unit.
+        X-SwitchMethod = "keep-old";
       };
       Service = {
         Type = "oneshot";
@@ -5181,6 +5426,14 @@ in
         OnStartupSec = "1min";
         OnUnitActiveSec = "5min";
         Persistent = false;
+      };
+      Install.WantedBy = [ "timers.target" ];
+    }; }
+    { neverest-mail-sync = {
+      Unit.Description = "Two-way neverest mail sync for the pimdir aerc tabs (every 10min)";
+      Timer = {
+        OnCalendar = "*:0/10";
+        Persistent = true;
       };
       Install.WantedBy = [ "timers.target" ];
     }; }

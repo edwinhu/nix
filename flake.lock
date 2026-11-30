@@ -454,6 +454,23 @@
         "url": "ssh://git@github.com/edwinhu/joycon-pad.git"
       }
     },
+    "mail-bridge-pimdir-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795972790,
+        "narHash": "sha256-VuNbgAlupn94hAp2ATbWA+HmxDWtVD4e8zJ0n1f3qas=",
+        "ref": "pimdir-readonly-provider",
+        "rev": "7e5a5d3401f1c398b46977da86aebb975ee45ac3",
+        "revCount": 198,
+        "type": "git",
+        "url": "ssh://git@github.com/edwinhu/mail-bridge.git"
+      },
+      "original": {
+        "ref": "pimdir-readonly-provider",
+        "type": "git",
+        "url": "ssh://git@github.com/edwinhu/mail-bridge.git"
+      }
+    },
     "mail-bridge-src": {
       "flake": false,
       "locked": {
@@ -781,6 +798,7 @@
         "homebrew-cask": "homebrew-cask",
         "homebrew-core": "homebrew-core",
         "joycon-pad-src": "joycon-pad-src",
+        "mail-bridge-pimdir-src": "mail-bridge-pimdir-src",
         "mail-bridge-src": "mail-bridge-src",
         "mml": "mml",
         "nix-homebrew": "nix-homebrew",

@@ -415,6 +415,10 @@ PYEOF
     # {{.Filename}} to the path it cached BEFORE the rename. Read messages
     # already carry the flag and never move, which is why only unread ones
     # failed. Only the flags after `:2,` change, so glob the stable base.
+    ACCT="" FOLDER="" MID=""
+    if [ "''${1:-}" = --imap ]; then
+      ACCT="''${2:-}" FOLDER="''${3:-}" MID="''${4:-}"; shift 4 || set --
+    fi
     MSG="''${1:-}"
     if [ -n "$MSG" ] && [ ! -r "$MSG" ]; then
       base="''${MSG%:2,*}"
@@ -424,7 +428,45 @@ PYEOF
         done
       fi
     fi
-    if [ -z "$MSG" ] || [ ! -r "$MSG" ]; then
+    # IMAP ACCOUNTS HAVE NO FILE. The pimdir tabs expand {{.Filename}} to
+    # nothing, so binds.conf passes `--imap ACCOUNT FOLDER MSGID` first (the
+    # filename last, where an empty one shifts nothing), and the
+    # message is fetched (BODY.PEEK, so it stays unread) from that account's
+    # loopback listener into a private temp file, removed on exit.
+    FETCHED=""
+    if { [ -z "$MSG" ] || [ ! -r "$MSG" ]; } && [ -n "$MID" ]; then
+      case "$ACCT" in
+        Personal) PORT=1147 ;;
+        Work) PORT=1146 ;;
+        *) PORT="" ;;
+      esac
+      if [ -n "$PORT" ]; then
+        FETCHED=$(mktemp "''${XDG_RUNTIME_DIR:-/tmp}/aerc-mail-tty.XXXXXX")
+        trap 'rm -f "$FETCHED"' EXIT
+        if python3 -I - "$PORT" "''${FOLDER:-INBOX}" "$MID" "$FETCHED" <<'PY'
+    import imaplib, sys
+    port, folder, mid, out = sys.argv[1:]
+    mid = mid.strip().strip("<>")
+    m = imaplib.IMAP4("127.0.0.1", int(port))
+    m.login("mail", "x")
+    for box in (folder, "INBOX"):
+        typ, _ = m.select('"%s"' % box.replace('"', '\\"'), readonly=True)
+        if typ != "OK":
+            continue
+        typ, d = m.uid("SEARCH", None, "HEADER", "Message-ID", '"<%s>"' % mid)
+        uids = d[0].split() if typ == "OK" and d and d[0] else []
+        if uids:
+            typ, b = m.uid("FETCH", uids[-1].decode(), "(BODY.PEEK[])")
+            for part in b:
+                if isinstance(part, tuple):
+                    open(out, "wb").write(part[1])
+                    sys.exit(0)
+    sys.exit(1)
+    PY
+        then MSG="$FETCHED"; fi
+      fi
+    fi
+    if [ -z "$MSG" ] || [ ! -r "$MSG" ] || [ ! -s "$MSG" ]; then
       echo "aerc-mail-tty: no readable message file: ''${1:-<none>}"; sleep 3; exit 1
     fi
 
@@ -466,7 +508,7 @@ PYEOF
     # IS the terminal's foreground group, so the keyboard reaches the browser
     # exactly as it did under exec. Backgrounding it, putting it in a new
     # session, or wrapping it in a subshell would each break that.
-    trap '${reap} "${urlFile}" >/dev/null 2>&1 || true' EXIT
+    trap '${reap} "${urlFile}" >/dev/null 2>&1 || true; [ -n "$FETCHED" ] && rm -f "$FETCHED"' EXIT
 
     # FRAME TRANSPORT. terminal-browser probes the terminal and picks File, Shared or Inline.
     # herdr advertises file_frame_transport, so the fast local path wins: the browser writes RGBA

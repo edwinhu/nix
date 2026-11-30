@@ -120,9 +120,15 @@
       url = "git+ssh://git@github.com/edwinhu/mail-bridge.git";
       flake = false;
     };
+    # The pimdir IMAP provider branch, for the neverest-backed aerc accounts
+    # (ports 1146/1147). Separate pin so mail-bridge-src (1143, sendmail) stays put.
+    mail-bridge-pimdir-src = {
+      url = "git+ssh://git@github.com/edwinhu/mail-bridge.git?ref=pimdir-readonly-provider";
+      flake = false;
+    };
   };
 
-  outputs = { self, darwin, nix-homebrew, homebrew-bundle, homebrew-core, homebrew-cask, presmihaylov-taps, dimentium-autoraise, home-manager, nixpkgs, nixpkgs-aerc, nixpkgs-cliamp, nixpkgs-onlyoffice, nixpkgs-stremio, nixpkgs-pipewire, mml, ortie, himalaya-tui, stylix, agenix, nixGL, nix-secrets, zellij-switch-wasm, joycon-pad-src, mail-bridge-src } @inputs:
+  outputs = { self, darwin, nix-homebrew, homebrew-bundle, homebrew-core, homebrew-cask, presmihaylov-taps, dimentium-autoraise, home-manager, nixpkgs, nixpkgs-aerc, nixpkgs-cliamp, nixpkgs-onlyoffice, nixpkgs-stremio, nixpkgs-pipewire, mml, ortie, himalaya-tui, stylix, agenix, nixGL, nix-secrets, zellij-switch-wasm, joycon-pad-src, mail-bridge-src, mail-bridge-pimdir-src } @inputs:
     let
       # Define user-host mappings.
       #
@@ -825,6 +831,20 @@
                   src = inputs.mail-bridge-src;
                   bun = prev.callPackage ./modules/shared/bun-pinned.nix {};
                 };
+                # The pimdir-provider build behind the neverest-backed aerc
+                # accounts (mail-bridge-pimdir-{work,personal}). Not in
+                # home.packages: its bin/mail-bridge would collide with the
+                # one above. Ships the branch's views files for --views.
+                mail-bridge-pimdir = (prev.callPackage ./modules/shared/mail-bridge.nix {
+                  src = inputs.mail-bridge-pimdir-src;
+                  bun = prev.callPackage ./modules/shared/bun-pinned.nix {};
+                }).overrideAttrs (old: {
+                  pname = "mail-bridge-pimdir";
+                  postInstall = (old.postInstall or "") + ''
+                    install -Dm644 config/views/work.json $out/share/mail-bridge/views/work.json
+                    install -Dm644 config/views/personal.json $out/share/mail-bridge/views/personal.json
+                  '';
+                });
 
                 # aerc with the upstream CheckMail UIDVALIDITY fix backported
                 # onto 0.21.0. Without it every IMAP header cache entry is
