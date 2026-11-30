@@ -168,19 +168,19 @@ let
       "${pkgs.python3}/bin/python3 ${./files/mbsync-guarded.py} "
       + "${pkgs.isync}/bin/mbsync /home/eh/.mbsyncrc ${pkgs.notmuch}/bin/notmuch personal --wait 360";
   };
+  # The pimdir sync is started FIRST: the mbsync pull can wait minutes on its
+  # lock or a Gmail socket timeout, and the aerc tabs read the pimdir store.
   pushRefreshWithPimdir = acct: pkgs.writeShellScript "push-refresh-${acct}" ''
-    ${mbsyncPushRefresh.${acct}}
-    rc=$?
     rt=''${XDG_RUNTIME_DIR:-/run/user/$(${pkgs.coreutils}/bin/id -u)}
     # The marker covers a push landing while neverest-mail-sync@${acct} is
     # already running, when `start` is a no-op.
     : > "$rt/neverest-mail-sync.want-${acct}"
     if /usr/bin/systemctl --user start --no-block neverest-mail-sync@${acct}.service; then
-      echo "push: mbsync rc=$rc; started neverest-mail-sync@${acct}" | /usr/bin/systemd-cat -t neverest-push-${acct}
+      echo "push: started neverest-mail-sync@${acct}" | /usr/bin/systemd-cat -t neverest-push-${acct}
     else
       echo "push: could not start neverest-mail-sync@${acct}" | /usr/bin/systemd-cat -t neverest-push-${acct} -p warning
     fi
-    exit "$rc"
+    ${mbsyncPushRefresh.${acct}}
   '';
 
   # carillon's pimdir.hooks.on-alarm-trigger: an Outlook reminder (a VALARM in
