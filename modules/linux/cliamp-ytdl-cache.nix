@@ -57,6 +57,7 @@
   applyPatches,
   callPackage,
   fetchFromGitHub,
+  emptyDirectory,
   lib,
 }:
 
@@ -78,7 +79,13 @@ let
     patches = [ ./cliamp-ytdl-url-cache.patch ];
   };
 in
-(callPackage "${patchedSrc}/nix/package.nix" { inherit version; }).overrideAttrs (prev: {
+(callPackage "${patchedSrc}/nix/package.nix" {
+  inherit version;
+  # No yt-dlp on the wrapper PATH: cliamp uses the pacman /usr/bin/yt-dlp,
+  # which `omarchy update` keeps current. A nix pin goes stale whenever
+  # YouTube rotates its player JS and breaks playback until hand-bumped.
+  yt-dlp = emptyDirectory;
+}).overrideAttrs (prev: {
   # Upstream's package.nix computed its vendorHash against a different nixpkgs;
   # this pin's Go produces a different module set. Tracks the pin, not the
   # patch -- net/url, os/exec and sync are stdlib, so the patch vendors nothing.
