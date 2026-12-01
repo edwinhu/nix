@@ -202,381 +202,33 @@ let
   # lives next to the derivation.
   aercChawanHtml = pkgs.callPackage ../../../modules/shared/chawan-html.nix { };
 
-  # Python helper for the PDF preview filter: speaks herdr's socket API.
-  aercPdfHelper = pkgs.writeText "herdr-graphics.py" ''
-"""herdr pane-graphics helper for the aerc PDF preview filter.
-
-Modes:
-
-  info <sock> <pane_id>
-      Print "<cell_w> <cell_h> <pane_cols> <pane_rows>" and exit 0, or exit 1
-      on any error. This is the GATE -- see fact 1.
-
-  stream <sock> <pane_id> <token> <status_file>
-      Read frame requests from stdin, one per line:
-          <png_path> <grid_cols> <grid_rows> <viewport_cols>
-      and keep the image on screen for as long as this process lives AND the
-      filter's indicator line (identified by <token>) is actually visible in
-      the pane. Writes "shown" / "hidden" / "blocked" to <status_file> so the
-      filter can tell the user when it is waiting on another part's stream.
-
-      Note the filter does NOT pass a row/column: the helper MEASURES where the
-      indicator actually is (fact 6) and derives placement from that.
-
-FACTS ESTABLISHED THE HARD WAY. Do not rediscover these.
-
-1. pane.graphics.info IS THE ONLY HONEST GATE. pane.graphics.set returns
-   {"result":{"type":"ok"}} even on a pane that cannot render anything -- it
-   stores the image regardless of whether any client can composite it. info()
-   is the only call that fails loudly (cell_size_unavailable).
-
-2. USE THE STREAM, NOT set(). set() rejects image data over 512 KiB
-   ("image_too_large"), and a full-pane page at exact cell resolution is over
-   that, so set() cannot do this job at all. The stream has no such limit
-   (verified: a 585,198-byte PNG that set() refuses transmits fine). The stream
-   is also connection-bound -- when this process dies, including SIGKILL, herdr
-   emits a kitty delete for the image.
-
-3. AERC DOES NOT KILL THE FILTER ON A PART SWITCH. Measured: Ctrl+j/Ctrl+k
-   switches the pane to another part, no delete is emitted, and both the filter
-   and this helper stay alive. So fact 2's teardown never fires, and without the
-   watcher below the page stays painted over whatever part you switched to.
-
-4. ONLY THE STREAM OWNER CAN CLEAR A STREAM-OWNED IMAGE, AND THERE IS EXACTLY
-   ONE STREAM PER PANE. pane.graphics.clear from another connection returns
-   stream_conflict and does nothing. "Hide" is therefore implemented by closing
-   our own stream (herdr turns that into a delete) and "restore" by reopening.
-
-5. A MESSAGE WITH TWO PDF PARTS RUNS TWO FILTERS AT ONCE, COMPETING FOR THAT
-   ONE STREAM. aerc starts a filter per part and keeps them all alive. The
-   loser gets stream_conflict. It must NOT treat that as fatal: it has to keep
-   retrying and take the stream over once the other part is hidden and releases
-   it. That is why the stream is opened lazily in the watcher, not at startup,
-   and why the token must be UNIQUE PER PROCESS -- with a shared marker each
-   helper sees the other's identical indicator line, concludes it is still
-   visible, never releases, and the two deadlock.
-
-6. DO NOT COMPUTE THE VERTICAL OFFSET ARITHMETICALLY. aerc's parts list grows
-   with the number of attachments, so the chrome below the viewer is not a
-   fixed height: measured 4 rows for text+2 PDFs (parts list + status) versus 1
-   for a lone PDF. The old `pane_rows - term_rows - 1` overshot by exactly the
-   extra part lines and pushed the page down the pane. We locate the token's
-   ACTUAL row in the pane text and place the image directly under it, which is
-   correct for any layout.
-"""
-import json
-import socket
-import struct
-import sys
-import threading
-import time
-
-POLL_SECONDS = 0.4
-INDENT = 2          # our indicator line starts with this many spaces
-
-
-def connect(sock_path):
-    s = socket.socket(socket.AF_UNIX)
-    s.settimeout(10)
-    s.connect(sock_path)
-    return s
-
-
-def recv_line(s):
-    buf = b""
-    while b"\n" not in buf:
-        chunk = s.recv(65536)
-        if not chunk:
-            raise EOFError("server closed connection")
-        buf += chunk
-    return buf.split(b"\n", 1)[0].decode()
-
-
-def png_size(data):
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise ValueError("not a PNG")
-    return struct.unpack(">II", data[16:24])
-
-
-def rpc(sock_path, method, params):
-    """One-shot request on its own connection. The streaming socket cannot be
-    reused for this: once upgraded it only accepts frame headers."""
-    s = connect(sock_path)
-    try:
-        s.sendall((json.dumps({"id": "r", "method": method, "params": params}) + "\n").encode())
-        return json.loads(recv_line(s))
-    finally:
-        s.close()
-
-
-def open_stream(sock_path, pane_id):
-    s = connect(sock_path)
-    s.sendall((json.dumps({"id": "s", "method": "pane.graphics.stream",
-                           "params": {"pane_id": pane_id}}) + "\n").encode())
-    reply = json.loads(recv_line(s))
-    if "error" in reply:
-        s.close()
-        raise OSError(reply["error"].get("code", "stream_open_failed"))
-    # Now a frame transport, not JSON-RPC: a header line then exactly
-    # data_length raw bytes. It never acks, so errors are invisible here --
-    # which is why info() gates first.
-    s.settimeout(None)
-    return s
-
-
-def mode_info(sock_path, pane_id):
-    reply = rpc(sock_path, "pane.graphics.info", {"pane_id": pane_id})
-    if "error" in reply:
-        sys.stderr.write("herdr graphics unavailable: %s\n"
-                         % reply["error"].get("code", "unknown"))
-        return 1
-    r = reply["result"]
-    cw, ch = int(r["cell_width_px"]), int(r["cell_height_px"])
-    if cw <= 0 or ch <= 0:
-        sys.stderr.write("herdr graphics unavailable: zero cell size\n")
-        return 1
-
-    reply = rpc(sock_path, "pane.layout", {})
-    if "error" in reply:
-        sys.stderr.write("pane layout unavailable: %s\n"
-                         % reply["error"].get("code", "unknown"))
-        return 1
-    layout = reply["result"]["layout"]
-    rect = None
-    for p in layout.get("panes", []):
-        if p.get("pane_id") == pane_id:
-            rect = p["rect"]
-    if rect is None:
-        rect = layout.get("area")
-    if not rect:
-        sys.stderr.write("pane layout has no rect for %s\n" % pane_id)
-        return 1
-    print(cw, ch, int(rect["width"]), int(rect["height"]))
-    return 0
-
-
-def find_token(sock_path, pane_id, token):
-    """Return (row, col) of our indicator line, or None if it is not on screen.
-
-    col is the pane column our terminal's column 0 maps to, recovered from the
-    indicator's leading whitespace.
-    """
-    reply = rpc(sock_path, "pane.read",
-                {"pane_id": pane_id, "source": "visible", "format": "text"})
-    text = reply.get("result", {}).get("read", {}).get("text")
-    if not text:
-        return None
-    for row, line in enumerate(text.split("\n")):
-        if token in line:
-            return row, max(0, (len(line) - len(line.lstrip(" "))) - INDENT)
-    return None
-
-
-def mode_stream(sock_path, pane_id, token, status_file):
-    conn = {"s": None}
-    want = {"frame": None}      # (png_path, gc, gr, img_cols)
-    sent = {"key": None}
-    status = [None]
-
-    def write_status(value):
-        if status_file and value != status[0]:
-            try:
-                with open(status_file, "w") as fh:
-                    fh.write(value + "\n")
-            except OSError:
-                pass
-            status[0] = value
-
-    def send_frame(path, gc, gr, col, row):
-        with open(path, "rb") as fh:
-            data = fh.read()
-        w, h = png_size(data)
-        header = {
-            "format": "png", "image_width": w, "image_height": h,
-            "data_length": len(data),
-            "placement": {"grid_cols": int(gc), "grid_rows": int(gr),
-                          "viewport_col": int(col), "viewport_row": int(row)},
-        }
-        conn["s"].sendall((json.dumps(header) + "\n").encode())
-        conn["s"].sendall(data)
-
-    def release():
-        if conn["s"] is not None:
-            try:
-                conn["s"].close()
-            except OSError:
-                pass
-            conn["s"] = None
-            sent["key"] = None
-
-    def watcher():
-        while True:
-            time.sleep(POLL_SECONDS)
-            frame = want["frame"]
-            if frame is None:
-                continue
-            try:
-                pos = find_token(sock_path, pane_id, token)
-            except Exception:
-                continue
-
-            if pos is None:                      # we are not the displayed part
-                release()
-                write_status("hidden")
-                continue
-
-            row, col = pos
-            path, gc, gr, img_cols = frame
-            place_col = col + max(0, (int(img_cols) - int(gc)) // 2)
-            place_row = row + 1                  # directly under the indicator
-            key = (path, gc, gr, place_col, place_row)
-
-            if conn["s"] is None:
-                try:
-                    conn["s"] = open_stream(sock_path, pane_id)
-                except OSError:
-                    # Another part's filter holds the single per-pane stream.
-                    # Keep retrying; it releases as soon as it is hidden.
-                    write_status("blocked")
-                    continue
-                sent["key"] = None
-            if key != sent["key"]:
-                try:
-                    send_frame(path, gc, gr, place_col, place_row)
-                    sent["key"] = key
-                except (OSError, ValueError, struct.error):
-                    release()
-                    write_status("blocked")
-                    continue
-            write_status("shown")
-
-    threading.Thread(target=watcher, daemon=True).start()
-
-    sys.stdout.write("ready\n")
-    sys.stdout.flush()
-    for line in sys.stdin:
-        parts = line.split()
-        if len(parts) != 4:
-            continue
-        want["frame"] = tuple(parts)
-        sent["key"] = None                       # force a resend for the new page
-    return 0
-
-
-def main():
-    if len(sys.argv) < 4:
-        sys.stderr.write(
-            "usage: herdr_graphics.py info <sock> <pane>\n"
-            "       herdr_graphics.py stream <sock> <pane> <token> <status_file>\n")
-        return 2
-    mode, sock_path, pane_id = sys.argv[1], sys.argv[2], sys.argv[3]
-    try:
-        if mode == "info":
-            return mode_info(sock_path, pane_id)
-        if mode == "stream":
-            token = sys.argv[4] if len(sys.argv) > 4 else None
-            status_file = sys.argv[5] if len(sys.argv) > 5 else None
-            if not token:
-                sys.stderr.write("stream mode requires a token\n")
-                return 2
-            return mode_stream(sock_path, pane_id, token, status_file)
-    except (OSError, EOFError, ValueError) as exc:
-        sys.stderr.write("herdr graphics error: %s\n" % exc)
-        return 1
-    sys.stderr.write("unknown mode %r\n" % mode)
-    return 2
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-  '';
+  # Python helper for the PDF preview filter: kitty graphics onto the hc
+  # terminal's own pty. Facts and modes are in the file's docstring.
+  aercPdfHelper = ./files/hc_graphics.py;
 
   aercPdfPreview = pkgs.writeShellScript "aerc-pdf-preview" ''
-    export PATH=${lib.makeBinPath [ pkgs.poppler-utils pkgs.python3 pkgs.coreutils pkgs.gawk pkgs.ncurses pkgs.libsixel ]}:$PATH
+    export PATH=${lib.makeBinPath [ pkgs.poppler-utils pkgs.python3 pkgs.coreutils pkgs.gawk pkgs.ncurses ]}:$PATH
     export AERC_PDF_HELPER=${aercPdfHelper}
-# aerc `!` filter: inline PDF page preview, rendered by herdr's pane-graphics
-# API rather than by anything aerc can see.
+# aerc `!` filter: inline PDF page preview in a Herdr-app (hc) terminal, drawn
+# as kitty graphics on the hc terminal's own pty rather than through aerc.
 #
-# WHY THIS WORKS WHERE EVERY IN-BAND APPROACH FAILED
-# --------------------------------------------------
-# aerc's embedded terminal PARSES AND DISCARDS kitty graphics APC sequences, so
-# a filter can never draw an image by writing escapes to its own stdout. This
-# filter never tries: it asks herdr, over herdr's unix socket, to composite the
-# image into the PANE. The bytes never pass through aerc. Placement is in grid
-# cells relative to the pane, so none of the pixel geometry that killed the
-# ueberzugpp attempt (pixels-per-cell, hosting window rect) is needed.
+# aerc's embedded terminal drops a child's kitty APC, and inside an hc
+# terminal aerc draws images (including a sixel it decoded) as half-blocks,
+# because the hc pty reports a zero pixel size. The helper (files/hc_graphics.py)
+# therefore writes the page to aerc's OUTER tty, places it under this
+# filter's indicator line, and hides it whenever that line leaves the screen.
+# Its docstring holds the measured facts; the ones that shape this script:
 #
-# NINE FACTS THAT COST A LOT OF TIME TO ESTABLISH -- do not rediscover them:
-#
-# 1. pane.graphics.info IS THE ONLY HONEST GATE. pane.graphics.set returns
-#    {"result":{"type":"ok"}} even for a pane that cannot possibly render --
-#    it stores the image regardless. info() is the only call that fails loudly
-#    (cell_size_unavailable) when nothing can be composited.
-#
-# 2. THE GATE NEEDS A POST-FLAG herdr CLIENT. Cell size is probed from the host
-#    terminal (CSI 16t) by each herdr CLIENT at client startup, and only when
-#    experimental.kitty_graphics is already enabled. A client that started
-#    before the flag was set reports cell_width_px=0 forever, and
-#    `herdr server reload-config` does NOT fix it -- the client process itself
-#    has to restart. Net effect: this filter degrades to the notice until the
-#    user's own herdr client has been restarted at least once since the flag
-#    went on. That is expected, and it is why the fallback has to be good.
-#    (An earlier theory that the client's viewport had to match the layout's
-#    was wrong; the real mechanism is the race in fact 9.)
-#
-# 3. herdr CROPS, IT DOES NOT SCALE. The placement's grid_cols/grid_rows set
-#    kitty's SOURCE-CROP rect to grid_cols*cell_w x grid_rows*cell_h. Handing
-#    it an image larger than that shows the top-left corner of the page; handing
-#    it a smaller one leaves the rest of the rect stale. So the page MUST be
-#    rendered at exactly grid_cols*cell_w x grid_rows*cell_h pixels. Rendering
-#    small and expecting herdr to scale up does not work.
-#
-# 4. set() CAPS IMAGE DATA AT 512 KiB; THE STREAM DOES NOT. A full-pane page at
-#    exact cell resolution exceeds the cap, so set() cannot do this job at all.
-#    The stream also ties the image to the connection: when the streaming
-#    process dies -- including SIGKILL -- herdr deletes the image by itself.
-#    That is why the helper is held open for the filter's whole life instead of
-#    firing one request and exiting. It makes q, :close and aerc exiting clean
-#    with no signal from aerc.
-#
-# 5. AERC DOES NOT KILL THE FILTER ON A PART SWITCH, so fact 4 does not cover
-#    the case that matters most. Measured: Ctrl+k moves the pane to another
-#    part, no delete is emitted, and both this script and the helper stay
-#    alive -- the page stays painted over whatever you switched to. aerc also
-#    REUSES the same filter when you switch back. The only observable signal is
-#    our own indicator line leaving the pane, so the helper polls pane.read for
-#    TOKEN. Hiding must be done BY THE STREAM OWNER: pane.graphics.clear from
-#    any other connection returns stream_conflict and does nothing.
-#
-# 6. TWO PDF ATTACHMENTS => TWO FILTERS COMPETING FOR ONE STREAM. aerc starts a
-#    filter per part and keeps them all running, but herdr allows exactly one
-#    graphics stream per pane. The loser must NOT give up: it retries until the
-#    other part is hidden and releases. Hence TOKEN is unique per process (a
-#    shared marker makes each helper see the other's identical indicator, never
-#    release, and deadlock), and "cannot get the stream" shows the notice as a
-#    WAITING state that clears itself, not a permanent failure.
-#
-# 7. THE VERTICAL OFFSET MUST BE MEASURED, NOT COMPUTED. aerc's parts list grows
-#    with the attachment count, so the chrome under the viewer is not fixed:
-#    4 rows for text+2 PDFs versus 1 for a lone PDF. The old
-#    `pane_rows - term_rows - 1` overshot by exactly the extra part lines and
-#    pushed the page down the pane. The helper now finds TOKEN's real row.
-#
-# 8. DO NOT TRY TO DEBUG THIS WITH herdr's TRACE LOGGING. The kitty compositor
-#    has an inviting trace vocabulary (`clipped_placement: success|...`) and the
-#    callsite symbols are in the nixpkgs binary, but the build is tracing's
-#    release_max_level_debug, so those events can NEVER fire (HERDR_LOG=trace
-#    yields 0 TRACE lines). To see whether an image reached the terminal, run
-#    the herdr client under a pty relay and read the kitty APC on the wire
-#    (a=t transmit / a=p place / a=d delete).
-#
-# 9. THE GATE IS RACY WHILE ANY PRE-FLAG CLIENT IS ATTACHED. herdr keeps ONE
-#    global host cell size and every client rewrites it, so a client reporting
-#    cell_width_px=0 re-reports it on every new client connect and can clobber
-#    a good value. A non-zero but WRONG value is possible too, from a client
-#    with a different cell size (e.g. an SSH client at 8x16 rather than the
-#    local 16x36) -- and since herdr crops rather than scales, that renders at
-#    the wrong scale rather than failing cleanly.
+# 1. THE GATE IS "INSIDE $HC_TERMINAL_ID WITH A WRITABLE PTY". No capability
+#    query is possible: the reply would arrive on aerc's input.
+# 2. A PART SWITCH DOES NOT KILL THIS FILTER, and aerc reuses it on the way
+#    back. The helper polls `hc read` for TOKEN, so the indicator line is load
+#    bearing and TOKEN must be unique per process (two PDF parts run two
+#    filters at once).
+# 3. THE VERTICAL OFFSET IS MEASURED from TOKEN's row, never computed: aerc's
+#    parts list under the viewer grows with the attachment count.
+# 4. SIGKILL LEAVES THE IMAGE ON SCREEN. cleanup() stops the helper with
+#    SIGTERM, which deletes it.
 set -u
 
 TMP=$(mktemp -d) || exit 0
@@ -617,7 +269,7 @@ notice() {
   fi
   [ -n "''${1:-}" ] && printf '  (inline preview unavailable: %s)\n' "$1"
   # Hold until aerc tears the viewer down (:close, q, or aerc exiting). Note
-  # a part switch does NOT kill us -- see fact 5 -- but the notice is plain
+  # a part switch does NOT kill us -- see fact 2 -- but the notice is plain
   # text, so a stale one is harmless where a stale image would not be.
   # Keys come from /dev/tty, NOT stdin -- stdin is the PDF pipe and is at EOF,
   # so reading it here would return instantly and blank the pane.
@@ -627,90 +279,21 @@ notice() {
   exit 0
 }
 
-# ------------------------------------------------------------------- hc / sixel
-# Inside a Herdr-app (hc) terminal there is no herdr TUI socket to composite
-# through, so draw the page as SIXEL: aerc's embedded terminal decodes sixel and
-# re-encodes it for the outer terminal (the same path the text/html filter
-# uses). The pane-graphics path below stays for HERDR_PANE_ID.
-#
-# MEASURED 2026-11-05: the Herdr app does NOT render sixel (DA1 there is
-# `62;22`, no `4`; a direct img2sixel dump in an hc terminal paints nothing),
-# and aerc drops the kitty APC it does render. So this branch only paints when
-# the outer terminal really takes sixel, opted into with AERC_PDF_SIXEL=1;
-# otherwise the notice (page count, `o` to open) holds the pane instead of a
-# silent blank.
-if [ -z "''${HERDR_PANE_ID:-}" ] && [ -n "''${HC_TERMINAL_ID:-}" ]; then
-  [ "''${AERC_PDF_SIXEL:-}" = 1 ] || notice "no inline graphics in Herdr-app terminals"
-  command -v pdfinfo  >/dev/null 2>&1 || notice "pdfinfo missing"
-  command -v pdftoppm >/dev/null 2>&1 || notice "pdftoppm missing"
-  SIXELER=""
-  if command -v img2sixel >/dev/null 2>&1; then SIXELER="img2sixel"
-  elif command -v chafa >/dev/null 2>&1; then SIXELER="chafa"
-  else notice "no sixel encoder"; fi
-  INFO_PDF=$(pdfinfo "$TMP/in.pdf" 2>/dev/null) || notice "unreadable PDF"
-  NPAGES=$(printf '%s\n' "$INFO_PDF" | awk '/^Pages:/{print $2}')
-  [ -n "''${NPAGES:-}" ] || notice "unreadable PDF"
-  ASPECT=$(printf '%s\n' "$INFO_PDF" | awk '/^Page size:/{if ($5>0) printf "%.6f", $3/$5}')
-  [ -n "''${ASPECT:-}" ] || ASPECT=0.772727
-  # No socket to ask for the cell size, and aerc's terminal reports no pixel
-  # size (xpixel=0), so take it from AERC_CELL_PX ("WxH") or the 16x36 of this
-  # host's ghostty.
-  CW=16; CH=36
-  case "''${AERC_CELL_PX:-}" in
-    [0-9]*x[0-9]*) CW=''${AERC_CELL_PX%x*}; CH=''${AERC_CELL_PX#*x} ;;
-  esac
-  COLS=''${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}
-  ROWS=''${LINES:-$(tput lines 2>/dev/null || echo 24)}
-  # Row 0 is the page indicator; leave one spare row and column so the image
-  # never scrolls the viewer.
-  read -r PX_W PX_H <<< "$(awk -v c="$COLS" -v r="$ROWS" -v cw="$CW" -v ch="$CH" -v a="$ASPECT" 'BEGIN {
-    aw = (c - 2) * cw; ah = (r - 3) * ch
-    if (aw < 50 || ah < 50) { print 0, 0; exit }
-    h = ah; w = h * a
-    if (w > aw) { w = aw; h = w / a }
-    printf "%d %d", w, h }')"
-  [ "''${PX_W:-0}" -gt 0 ] || notice "pane too small"
-  hc_page=1
-  hc_show() {
-    local n="$1" out="$TMP/pg-$1.png"
-    if [ ! -f "$out" ]; then
-      pdftoppm -png -f "$n" -l "$n" -scale-to-x "$PX_W" -scale-to-y "$PX_H" \
-        "$TMP/in.pdf" "$TMP/raw-$n" 2>/dev/null || return 1
-      mv "$TMP/raw-$n"*.png "$out" 2>/dev/null || return 1
-    fi
-    printf '\033[2J\033[H  page %s/%s\n' "$n" "$NPAGES"
-    if [ "$SIXELER" = "img2sixel" ]; then img2sixel "$out" 2>/dev/null
-    else chafa -f sixel -s "$((COLS - 2))x$((ROWS - 3))" "$out" 2>/dev/null; fi
-  }
-  hc_show "$hc_page" || printf '  page %s: render failed\n' "$hc_page"
-  if [ -r /dev/tty ]; then
-    while IFS= read -r -N1 key < /dev/tty; do
-      case "$key" in
-        j|n) [ "$hc_page" -lt "$NPAGES" ] && { hc_page=$((hc_page + 1)); hc_show "$hc_page"; } ;;
-        k|p) [ "$hc_page" -gt 1 ] && { hc_page=$((hc_page - 1)); hc_show "$hc_page"; } ;;
-        q) break ;;
-      esac
-    done
-  fi
-  exit 0
-fi
-
 # ---------------------------------------------------------------------- gate
 HELPER="''${AERC_PDF_HELPER:-}"
-[ -n "$HELPER" ] || HELPER="$(dirname "$0")/herdr_graphics.py"
+[ -n "$HELPER" ] || HELPER="$(dirname "$0")/hc_graphics.py"
 
 command -v pdfinfo  >/dev/null 2>&1 || notice "pdfinfo missing"
 command -v pdftoppm >/dev/null 2>&1 || notice "pdftoppm missing"
 command -v python3  >/dev/null 2>&1 || notice "python3 missing"
+command -v "''${HC_BIN:-hc}" >/dev/null 2>&1 || notice "hc missing"
 [ -r "$HELPER" ]                    || notice "helper missing"
-[ -n "''${HERDR_PANE_ID:-}" ]         || notice "not in a herdr pane"
+[ -n "''${HC_TERMINAL_ID:-}" ]        || notice "not in a Herdr terminal"
 
-SOCK="''${HERDR_SOCKET_PATH:-$HOME/.config/herdr/herdr.sock}"
-[ -S "$SOCK" ] || notice "no herdr socket"
-
-INFO=$(python3 "$HELPER" info "$SOCK" "$HERDR_PANE_ID" 2>/dev/null) || notice "graphics unavailable"
-read -r CELL_W CELL_H PANE_COLS PANE_ROWS <<< "$INFO"
-case "$CELL_W$CELL_H$PANE_COLS$PANE_ROWS" in '''|*[!0-9]*) notice "bad geometry" ;; esac
+INFO=$(python3 "$HELPER" info "$HC_TERMINAL_ID" 2>/dev/null) || notice "graphics unavailable"
+read -r CELL_W CELL_H _PANE_COLS _PANE_ROWS OUTER_TTY <<< "$INFO"
+case "$CELL_W$CELL_H" in '''|*[!0-9]*) notice "bad geometry" ;; esac
+[ -n "''${OUTER_TTY:-}" ] || notice "no terminal pty"
 
 INFO_PDF=$(pdfinfo "$TMP/in.pdf" 2>/dev/null) || notice "unreadable PDF"
 NPAGES=$(printf '%s\n' "$INFO_PDF" | awk '/^Pages:/{print $2}')
@@ -720,54 +303,21 @@ ASPECT=$(printf '%s\n' "$INFO_PDF" | awk '/^Page size:/{if ($5>0) printf "%.6f",
 [ -n "''${ASPECT:-}" ] || ASPECT=0.772727
 
 # ------------------------------------------------------------------ geometry
-# The filter's own terminal is aerc's message-viewer sub-rect, somewhere inside
-# the herdr pane. Placement is pane-relative, so we need that offset. aerc puts
-# the viewer flush to the right edge of the pane, with the status line below it.
+# Only the SIZE is computed here; the helper measures the POSITION (fact 3).
 TERM_COLS=''${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}
 TERM_ROWS=''${LINES:-$(tput lines 2>/dev/null || echo 24)}
-
-
-# Row 0 of our terminal keeps the page indicator; the image occupies the rest.
-# We compute only the SIZE here. The POSITION is measured by the helper from
-# where our indicator actually lands in the pane (fact 7).
-PLACE=$(python3 -c '
-import sys
-cell_w, cell_h, term_cols, term_rows, aspect = (
-    int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]),
-    float(sys.argv[5]))
-
-img_cols = term_cols
-img_rows = term_rows - 1          # row 0 is the indicator line
-if img_cols < 4 or img_rows < 4:
-    raise SystemExit(1)
-
-avail_w, avail_h = img_cols * cell_w, img_rows * cell_h
-h = avail_h
-w = h * aspect
-if w > avail_w:
-    w = avail_w
-    h = w / aspect
-
-# Snap to whole cells so the crop rect and the rendered image agree exactly.
-gc = max(1, min(img_cols, int(w // cell_w)))
-gr = max(1, min(img_rows, int(h // cell_h)))
-print(gc, gr, img_cols, gc * cell_w, gr * cell_h)
-' "$CELL_W" "$CELL_H" "$TERM_COLS" "$TERM_ROWS" "$ASPECT" 2>/dev/null) \
+PLACE=$(python3 "$HELPER" fit "$CELL_W" "$CELL_H" "$TERM_COLS" "$TERM_ROWS" "$ASPECT" 2>/dev/null) \
   || notice "pane too small"
-read -r GC GR IMG_COLS PX_W PX_H <<< "$PLACE"
+read -r GC GR IMG_COLS PX_W PX_H BIND <<< "$PLACE"
 
 # -------------------------------------------------------------------- stream
 FIFO="$TMP/ctl"
 STATUS="$TMP/status"
 mkfifo "$FIFO" || notice "no fifo"
-# TOKEN must be UNIQUE PER PROCESS (fact 6): two PDF attachments mean two
-# filters running at once, and with a shared marker each helper would see the
-# other's identical indicator line, believe itself still visible, never release
-# the single per-pane stream, and deadlock. $$ plus a clock read is enough.
-# $$ is unique among the concurrently-live filters, which is all that matters;
-# the brackets keep it from matching digits elsewhere in the pane text.
+# Unique per process (fact 2); the brackets keep it from matching digits
+# elsewhere on screen.
 TOKEN="[$$]"
-python3 "$HELPER" stream "$SOCK" "$HERDR_PANE_ID" "$TOKEN" "$STATUS" \
+python3 "$HELPER" stream "$HC_TERMINAL_ID" "$OUTER_TTY" "$TOKEN" "$STATUS" \
   < "$FIFO" > "$TMP/ready" 2>"''${AERC_PDF_DEBUG:-/dev/null}" &
 HELPER_PID=$!
 exec 3> "$FIFO"
@@ -783,13 +333,13 @@ done
 render_page() {
   local n="$1" out="$TMP/pg-$1.png"
   if [ ! -f "$out" ]; then
-    # Exact pixel size: herdr crops to grid_cols*cell_w x grid_rows*cell_h, so
-    # anything else shows a cropped edge (fact 3).
+    # The terminal scales the image to the placement, so this size only sets
+    # sharpness: one image pixel per screen pixel at the assumed cell size.
     pdftoppm -png -f "$n" -l "$n" -scale-to-x "$PX_W" -scale-to-y "$PX_H" \
       "$TMP/in.pdf" "$TMP/raw-$n" 2>/dev/null || return 1
     mv "$TMP/raw-$n"*.png "$out" 2>/dev/null || return 1
   fi
-  printf '%s %s %s %s\n' "$out" "$GC" "$GR" "$IMG_COLS" >&3
+  printf '%s %s %s %s %s\n' "$out" "$GC" "$GR" "$IMG_COLS" "$BIND" >&3
 }
 
 page=1
@@ -799,17 +349,15 @@ draw() {
   # Page counter only. The j/k and q hints used to be spelled out here, but the
   # line sits above every page you look at and you already know the bindings.
   # The line itself is NOT decorative and must not be dropped: the helper finds
-  # TOKEN's row to place the image (fact 7) and polls for it to notice a part
-  # switch (fact 5). Keep the INDENT spaces and keep TOKEN greppable in the
+  # TOKEN's row to place the image (fact 3) and polls for it to notice a part
+  # switch (fact 2). Keep the INDENT spaces and keep TOKEN greppable in the
   # pane's TEXT — it is dimmed for the eye, not removed from the buffer.
   printf '\033[2J\033[H  page %s/%s\033[2;90m %s\033[0m\n' \
     "$page" "$NPAGES" "$TOKEN"
-  # Never a silent blank pane: while another part's filter holds the stream we
-  # show the notice, and it clears itself the moment we get the image up.
+  # Never a silent blank pane: until the helper reports the image up, show the
+  # notice; the next draw clears it.
   if [ "$state" != "shown" ]; then
     printf '\n  PDF — %s pages, %sB. Press o to open in hylo.\n' "$NPAGES" "$SIZE"
-    [ "$state" = "blocked" ] && \
-      printf '  (waiting for the other attachment'\'''s preview to release…)\n'
   fi
   last_state="$state"
 }
@@ -824,7 +372,7 @@ show
 
 # Keys from /dev/tty: stdin is the PDF pipe (already drained), so reading it
 # would spin at EOF and tear the preview down immediately. The 1s timeout also
-# drives the status poll, so a waiting notice clears once the image appears.
+# drives the status poll, so the notice clears once the image appears.
 if [ -r /dev/tty ]; then
   while true; do
     if IFS= read -r -N1 -t 1 key < /dev/tty; then
@@ -1538,23 +1086,13 @@ exit 0
     # CSI 16t returns nothing. img2sixel's -w takes only pixels or a percent,
     # so there is nothing to hand it and `-w $unknown` silently no-ops.
     #
-    # herdr knows the cell size and its socket is already in the environment,
-    # so ask it instead: cell_w/cell_h from pane.graphics.info, columns/rows
-    # from the filter's own terminal, and the message view's pixel rect falls
-    # out. The 16x36 fallback is this host's ghostty, used only if herdr is
-    # unreachable.
+    # Nothing in reach reports the cell size either (the herdr TUI socket that
+    # did is retired), so take AERC_CELL_PX="WxH", else this host's ghostty
+    # cell of 16x36.
     CW=16; CH=36
-    if [ -n "''${HERDR_PANE_ID:-}" ]; then
-      INFO=$(python3 ${aercPdfHelper} info \
-        "''${HERDR_SOCKET_PATH:-$HOME/.config/herdr/herdr.sock}" \
-        "$HERDR_PANE_ID" 2>/dev/null) || INFO=""
-      [ -n "$INFO" ] && read -r CW CH _ _ <<<"$INFO"
-    elif [ -n "''${HC_TERMINAL_ID:-}" ]; then
-      # Herdr-app terminal: no socket to ask; AERC_CELL_PX="WxH" overrides.
-      case "''${AERC_CELL_PX:-}" in
-        [0-9]*x[0-9]*) CW=''${AERC_CELL_PX%x*}; CH=''${AERC_CELL_PX#*x} ;;
-      esac
-    fi
+    case "''${AERC_CELL_PX:-}" in
+      [0-9]*x[0-9]*) CW=''${AERC_CELL_PX%x*}; CH=''${AERC_CELL_PX#*x} ;;
+    esac
     COLS=''${COLUMNS:-80}; ROWS=''${LINES:-24}
     # -4 rows: aerc draws the parts list and status line under the viewer.
     # -2 columns is a safety margin, not a measurement. It was added chasing a
@@ -4592,7 +4130,10 @@ in
       Service = {
         Type = "oneshot";
         ExecStart = toString (pkgs.writeShellScript "tzupdate-follow" ''
-          tz=$(/usr/bin/tzupdate --print-only --timeout 20) || exit 0
+          # A zone written to ~/.config/tzupdate/pin wins over geo-IP (home IP geolocates to Chicago).
+          pin="$HOME/.config/tzupdate/pin"
+          if [ -s "$pin" ]; then tz=$(tr -d '[:space:]' < "$pin")
+          else tz=$(/usr/bin/tzupdate --print-only --timeout 20) || exit 0; fi
           [ -n "$tz" ] || exit 0
           [ "$tz" = "$(/usr/bin/timedatectl show -p Timezone --value)" ] && exit 0
           exec /usr/bin/timedatectl set-timezone "$tz"
