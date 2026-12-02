@@ -114,16 +114,15 @@ let
       nodejs
       zeromq
 
-      # Language servers for Claude Code's LSP plugins (pyright-lsp, gopls-lsp,
-      # typescript-lsp, rust-analyzer-lsp). These MUST be global: Claude Code
+      # Language servers for Claude Code's LSP plugins (gopls-lsp, typescript-lsp,
+      # rust-analyzer-lsp). These MUST be global: Claude Code
       # resolves an LSP `command` from PATH only -- never a project venv, pixi env
-      # or node_modules/.bin -- so a project-local server is unreachable. Project
-      # fidelity comes from config instead (pyrightconfig.json names the
-      # interpreter; typescript-language-server loads the project's own tsserver
-      # from node_modules when there is one, and falls back to the `typescript`
-      # here otherwise). One per language actually used across ~/projects:
-      # python, go, typescript, rust.
-      pyright
+      # or node_modules/.bin -- so a project-local server is unreachable.
+      # typescript-language-server loads the project's own tsserver from
+      # node_modules when there is one, and falls back to the `typescript` here
+      # otherwise. Python's server is Astral ty, pinned in mise and launched by
+      # the ty-lsp skills-dir plugin (which finds the project's pixi env), so it
+      # is not installed here.
       go              # gopls is inert without the toolchain: it shells out to `go list`
       gopls
       typescript-language-server
