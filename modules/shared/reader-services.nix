@@ -1,6 +1,7 @@
 # Cross-platform reader services: chrome-cdp + readwise-reader-tools (+ its
 # cloudflared tunnel) + the paperpile→readwise sync + the crumb session refresh
-# timer (Linux only — it borrows from the everyday browser on CDP :9222).
+# timer (Linux only — it borrows from the everyday browser on CDP :9222) + the
+# saver's egress (Linux only): cdp-gate and the Proton wireproxy tunnel behind it.
 #
 # ONE module, TWO backends. On Linux (home-manager on omarchy/alarm) it emits
 # systemd *user* services + a timer (and, where readwise is enabled, the
@@ -45,6 +46,17 @@ let
   sweepInterval = 3 * 60 * 60; # 3h == 10800s (matches launchd StartInterval)
 
   chromeCdpBin = "${home}/.local/bin/chrome-cdp"; # symlink -> repo bin/chrome-cdp
+  cdpGateBin = "${home}/projects/chrome-cdp/bin/cdp-gate";
+
+  # ---- Proton egress for the saver (Linux): cdp-gate :9251 -> wireproxy SOCKS5 :1082 ----
+  # The agenix secret is the whole Proton wg-quick .conf; wireproxy pulls it in with WGConfig,
+  # so the store-side config holds a path only. wireproxy does not expand ${XDG_RUNTIME_DIR},
+  # so the secret gets an absolute path; agenix's default symlink=true keeps the decrypted key
+  # on tmpfs and puts only a link here. Declared only when the .age exists (one missing file
+  # fails every agenix secret); without it wireproxy cannot start and walled hosts get 502.
+  hasWgSecret = builtins.pathExists "${nix-secrets}/proton-wg-cdp-saver.age";
+  wgSecretPath = "${config.xdg.configHome}/wireproxy/proton-wg-cdp-saver.conf";
+  wireproxyConf = "${config.xdg.configHome}/wireproxy/proton.conf";
   readwiseDir = "${home}/projects/readwise-reader-tools";
   sweepScript = "${readwiseDir}/scripts/sweep.sh";
   envFile = "${readwiseDir}/.env"; # 0600, agenix-sourced, gitignored — never committed
@@ -236,7 +248,9 @@ in
         # uwsm exports WAYLAND_DISPLAY / DBUS into graphical-session.target user
         # services, which chromium needs even headless.
         PartOf = [ "graphical-session.target" ];
-        After = [ "graphical-session.target" ];
+        # The saver's only route out is the gate's --proxy-server; no gate, no browser.
+        Requires = [ "cdp-gate.service" ];
+        After = [ "graphical-session.target" "cdp-gate.service" ];
         # Rate limiting belongs in [Unit]; systemd ignores these under [Service]
         # ("Unknown key … in section [Service]") and the limit silently vanishes.
         StartLimitIntervalSec = 120;
@@ -262,6 +276,61 @@ in
         StandardError = "append:${logDir}/chrome-cdp.err";
       };
       Install.WantedBy = [ "graphical-session.target" ];
+    };
+
+    # See hasWgSecret / wgSecretPath above.
+    age.secrets.proton-wg-cdp-saver = lib.mkIf (cfg.enableChromeCdp && hasWgSecret) {
+      file = "${nix-secrets}/proton-wg-cdp-saver.age";
+      path = wgSecretPath;
+      mode = "400";
+    };
+
+    xdg.configFile."wireproxy/proton.conf" = lib.mkIf cfg.enableChromeCdp {
+      text = ''
+        WGConfig = ${wgSecretPath}
+
+        [Socks5]
+        BindAddress = 127.0.0.1:1082
+      '';
+    };
+
+    systemd.user.services.proton-wireproxy = lib.mkIf cfg.enableChromeCdp {
+      Unit = {
+        Description = "wireproxy — Proton WireGuard egress as SOCKS5 on 127.0.0.1:1082 (cdp-gate upstream)";
+        # agenix.service decrypts the WireGuard conf this reads.
+        Wants = [ "agenix.service" ];
+        After = [ "agenix.service" ];
+      };
+      Service = {
+        Type = "simple";
+        ExecStart = "${pkgs.wireproxy}/bin/wireproxy -c ${wireproxyConf}";
+        Restart = "on-failure";
+        RestartSec = 5;
+        StandardOutput = "append:${logDir}/proton-wireproxy.log";
+        StandardError = "append:${logDir}/proton-wireproxy.err";
+      };
+    };
+
+    systemd.user.services.cdp-gate = lib.mkIf cfg.enableChromeCdp {
+      Unit = {
+        Description = "cdp-gate — CONNECT proxy on 127.0.0.1:9251; walled hosts egress only via proton-wireproxy";
+        # Wants, never Requires: Requires would stop the gate (and with it the saver) whenever
+        # the tunnel stops, where the gate must stay up and refuse walled CONNECTs with 502.
+        Wants = [ "proton-wireproxy.service" ];
+        After = [ "proton-wireproxy.service" ];
+        StartLimitIntervalSec = 120;
+        StartLimitBurst = 5;
+      };
+      Service = {
+        Type = "simple";
+        # bin/cdp-gate runs bash and python3 from PATH.
+        Environment = [ "PATH=${linuxPath}" "HOME=${home}" ];
+        ExecStart = "${cdpGateBin} serve";
+        Restart = "on-failure";
+        RestartSec = 5;
+        StandardOutput = "append:${logDir}/cdp-gate.log";
+        StandardError = "append:${logDir}/cdp-gate.err";
+      };
     };
 
     # Detects a wedged (alive-but-unresponsive) CDP port and restarts the daemon;
