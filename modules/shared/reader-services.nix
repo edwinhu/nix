@@ -323,8 +323,13 @@ in
       };
       Service = {
         Type = "simple";
-        # bin/cdp-gate runs bash and python3 from PATH.
-        Environment = [ "PATH=${linuxPath}" "HOME=${home}" ];
+        # bin/cdp-gate runs bash and python3 from PATH. The gate dials :1082 for walled hosts only
+        # while its listener is owned by this exact wireproxy binary, so a squatter gets 502.
+        Environment = [
+          "PATH=${linuxPath}"
+          "HOME=${home}"
+          "CDP_GATE_UPSTREAM_EXE=${pkgs.wireproxy}/bin/wireproxy"
+        ];
         ExecStart = "${cdpGateBin} serve";
         Restart = "on-failure";
         RestartSec = 5;
