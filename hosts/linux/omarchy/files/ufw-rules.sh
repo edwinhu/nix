@@ -27,6 +27,7 @@ IFACE_RULES=(
   "tailscale0|22|tcp|ssh over tailscale"
   "tailscale0|53|udp|adguard home dns over tailscale"
   "tailscale0|53|tcp|adguard home dns over tailscale"
+  "tailscale0|8765|tcp|session-waits nightly reports (static html)"
 )
 
 # iface | source prefix | proto | comment  (any port, from a non-routable source).
