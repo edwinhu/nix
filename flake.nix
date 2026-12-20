@@ -471,6 +471,10 @@
                   # sends no User-Agent and crates.io now 403s it.
                   elio = (import inputs.nixpkgs-onlyoffice { system = prev.stdenv.hostPlatform.system; }).callPackage ./modules/shared/elio.nix {};
                   onlyoffice-x2t = prev.callPackage ./modules/shared/onlyoffice-x2t.nix {};
+                  # mise from the nixpkgs-aerc pin: the main lock's 2026.7.0 predates
+                  # aqua registry `variants:`, so aqua:anthropics/claude-code fails
+                  # with "relative URL without a base".
+                  mise = (import inputs.nixpkgs-aerc { system = prev.stdenv.hostPlatform.system; }).mise;
                   onlyoffice-docbuilder = (import inputs.nixpkgs-onlyoffice { system = prev.stdenv.hostPlatform.system; }).callPackage ./modules/shared/onlyoffice/docbuilder.nix {};
                     # ast-grep 0.41.0 test_scan_invalid_rule_id fails with "Illegal byte sequence"
                   # on macOS after nixpkgs update to 2026-03-08
@@ -557,6 +561,10 @@
                 # elio via newer nixpkgs: the main lock's cargo vendor fetcher
                 # sends no User-Agent and crates.io now 403s it.
                 elio = (import inputs.nixpkgs-onlyoffice { system = prev.stdenv.hostPlatform.system; }).callPackage ./modules/shared/elio.nix {};
+                # mise from the nixpkgs-aerc pin: the main lock's 2026.7.0 predates
+                # aqua registry `variants:`, so aqua:anthropics/claude-code fails
+                # with "relative URL without a base".
+                mise = (import inputs.nixpkgs-aerc { system = prev.stdenv.hostPlatform.system; }).mise;
                 # himalaya v2 + its un-bundled composer, both from upstream's
                 # prebuilt releases. nixpkgs is stuck at 2.0.0, whose vendored
                 # pimalaya-cli 0.1.3 aborts on EPIPE (`.unwrap()` on a write to
