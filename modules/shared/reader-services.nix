@@ -313,7 +313,7 @@ in
 
     systemd.user.services.cdp-gate = lib.mkIf cfg.enableChromeCdp {
       Unit = {
-        Description = "cdp-gate — CONNECT proxy on 127.0.0.1:9251; walled hosts egress only via proton-wireproxy";
+        Description = "cdp-gate — CONNECT proxy on 127.0.0.1:9251; walled hosts egress via proton-wireproxy, except walled.toml [egress].direct";
         # Wants, never Requires: Requires would stop the gate (and with it the saver) whenever
         # the tunnel stops, where the gate must stay up and refuse walled CONNECTs with 502.
         Wants = [ "proton-wireproxy.service" ];
