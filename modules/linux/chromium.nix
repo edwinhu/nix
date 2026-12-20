@@ -127,7 +127,8 @@
       # threads (ls /proc/<renderer>/task/*/comm | grep dav1d).
       # Glic is Gemini in Chrome (tab-strip button; signs in via the OAuth flags below).
       # OverlayScrollbar: Omarchy 4.5 migration 1791376887 sed-appends it unless its grep finds it here.
-      --enable-features=TouchpadOverscrollHistoryNavigation,WebRTCPipeWireCapturer,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,Glic,OverlayScrollbar
+      # AcceleratedVideoEncoder: Omarchy migration 1795778751 sed-appends it unless its grep finds it here.
+      --enable-features=TouchpadOverscrollHistoryNavigation,WebRTCPipeWireCapturer,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,Glic,OverlayScrollbar,AcceleratedVideoEncoder
       # Gemini shortcut; Chromium leaves Alt+G unbound on Linux and Hyprland binds G only with Super.
       --glic-default-hotkey=Alt+G
       # The features above are NOT sufficient on their own: Chromium's
@@ -203,6 +204,30 @@
       # Omarchy migration 1791935188 appends this with `>>` unless `grep -qxF`
       # finds it; against this read-only file the append fails the update.
       --no-default-browser-check
+    '';
+  };
+
+  # Google Chrome (Omarchy's default browser since 2026-12) reads its own
+  # chrome-flags.conf through the google-chrome-stable launcher. Same CDP and
+  # video flags as above, minus the OAuth pair (Chrome ships Google's own) and
+  # Glic's hotkey. Chrome needs the same root-owned policies, under its own path:
+  #   sudo install -Dm644 /etc/chromium/policies/managed/*.json -t /etc/opt/chrome/policies/managed/
+  # Only one browser can own :9222; whichever starts first wins.
+  xdg.configFile."chrome-flags.conf" = {
+    force = true;
+    text = ''
+      --ozone-platform=wayland
+      --ozone-platform-hint=wayland
+      --enable-features=TouchpadOverscrollHistoryNavigation,WebRTCPipeWireCapturer,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,OverlayScrollbar,AcceleratedVideoEncoder
+      --disable-gpu-driver-bug-workarounds
+      --force-renderer-accessibility
+      --load-extension=/usr/share/omarchy/default/chromium/extensions/copy-url,/usr/share/omarchy/default/chromium/extensions/yt-dlp,/usr/share/omarchy/default/chromium/extensions/whatsapp-slim
+      --password-store=gnome-libsecret
+      --remote-debugging-port=9222
+      --remote-allow-origins=*
+      --disable-backgrounding-occluded-windows
+      --no-default-browser-check
+      --no-first-run
     '';
   };
 }
