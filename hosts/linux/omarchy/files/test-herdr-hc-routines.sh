@@ -45,7 +45,7 @@ case "\$1" in
   server) exit 0 ;;
   ls) jq -s '{terminals: .}' "\$T"/*.json 2>/dev/null ;;
   get) f=\$(find_t "\$2") && cat "\$f" || { echo '{"error":{"kind":"not_found"}}'; exit 1; } ;;
-  send) shift; ifidle=0; [ "\$1" = --if ] && { ifidle=1; shift 2; }
+  send) [ -n "\${HC_TERMINAL_ID:-}" ] && echo "WRAPPED \$*" >> "$WORK/log"; shift; ifidle=0; [ "\$1" = --if ] && { ifidle=1; shift 2; }
     f=\$(find_t "\$1") || exit 1
     [ "\$ifidle" = 0 ] || [ "\$(jq -r .status.state "\$f")" = idle ] || exit 1
     pid=\$(jq -r .foreground.pid "\$f")
@@ -105,6 +105,26 @@ reset; term a t1f assistant idle Assistant
 run "$WORK/deliver.sh" assistant "do the thing" Assistant; rc=$?
 [ $rc -eq 0 ] && logged '^hc send --if idle t1f do the thing'; check "idle text delivered, confirmed by turn advance" $?
 
+# A Claude session that has finished a turn reports `done`, and `hc send --if idle` refuses it
+# ("t is done, not idle"); the nightly /clear failed this way on 2026-12-06 and 12-07.
+reset; term a t1f assistant done Assistant
+run "$WORK/deliver.sh" assistant /clear Assistant; rc=$?
+[ $rc -eq 0 ] && logged '^hc send t1f /clear' && ! logged '^hc kill'; check "DONE assistant: /clear sent without --if idle and takes" $?
+
+reset; term a t1f assistant done Assistant
+run "$WORK/deliver.sh" assistant "do the thing" Assistant; rc=$?
+[ $rc -eq 0 ] && logged '^hc send t1f do the thing'; check "DONE assistant: text delivered" $?
+
+# hc wraps text sent from inside an hc terminal as <hc from=...>, so a slash command arrives
+# as a message; the deliver script must send slash commands without the terminal identity.
+reset; term a t1f assistant done Assistant
+( cd "$AD" && HC_TERMINAL_ID=t9 HOME="$WORK/home" CLAUDE_CONFIG_DIR="$WORK/claude" PATH="$WORK/bin:$PATH" bash "$WORK/deliver.sh" assistant /clear Assistant ) >"$WORK/out" 2>&1; rc=$?
+[ $rc -eq 0 ] && ! logged '^WRAPPED'; check "slash command from inside hc is sent unwrapped" $?
+
+reset; term a t1f assistant done Assistant
+( cd "$AD" && HC_TERMINAL_ID=t9 HOME="$WORK/home" CLAUDE_CONFIG_DIR="$WORK/claude" PATH="$WORK/bin:$PATH" bash "$WORK/deliver.sh" assistant "hello there" Assistant ) >"$WORK/out" 2>&1; rc=$?
+[ $rc -eq 0 ] && logged '^WRAPPED'; check "plain text from inside hc keeps its sender identity" $?
+
 echo "claude-assistant-keepalive"
 reset; term a t1f assistant idle Assistant
 run "$WORK/keepalive.sh"; rc=$?
@@ -126,6 +146,10 @@ echo "claude-assistant-shutdown"
 reset; term a t1f assistant idle Assistant
 run "$WORK/shutdown.sh"; rc=$?
 [ $rc -eq 0 ] && logged '^hc send --if idle t1f /clear' && ! logged '^hc kill'; check "idle assistant is /cleared, never killed" $?
+
+reset; term a t1f assistant done Assistant
+run "$WORK/shutdown.sh"; rc=$?
+[ $rc -eq 0 ] && logged '^hc send t1f /clear' && ! logged '^hc kill'; check "DONE assistant is /cleared by the nightly reset" $?
 
 reset; term a t1f assistant working Assistant
 run "$WORK/shutdown.sh"; rc=$?

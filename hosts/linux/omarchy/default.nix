@@ -1583,9 +1583,18 @@ exit 0
           idle|done) ;;
           *) echo "$NAME ($HC_T) is $HC_STATE; not sending $TEXT" >&2; exit 1 ;;
         esac
+        # `--if` takes only idle|working, and a session whose turn finished reports `done`, which
+        # `--if idle` refuses; the state was just checked, so a done terminal is sent to plainly.
+        # From inside an hc terminal, hc wraps sent text as <hc from=...>, which turns a slash
+        # command into a plain message; drop the terminal identity for a slash command.
+        hc_send() {
+          local pre=()
+          case "$1" in /*) pre=(env -u HC_TERMINAL_ID -u HC_TERMINAL_SOCKET -u HC_SCOPE) ;; esac
+          if [ "$HC_STATE" = idle ]; then "''${pre[@]}" hc send --if idle "$HC_T" "$1"; else "''${pre[@]}" hc send "$HC_T" "$1"; fi
+        }
         if [ "$TEXT" = /clear ]; then
           BEFORE=$(hc_session)
-          hc send --if idle "$HC_T" /clear >/dev/null 2>&1
+          SOUT=$(hc_send /clear 2>&1) || echo "hc send /clear: $SOUT" >&2
           AFTER=""
           for _ in $(seq 1 20); do
             AFTER=$(hc_session)
@@ -1604,7 +1613,7 @@ exit 0
           echo "/clear to $NAME ($HC_T) did not take (session still $BEFORE)" >&2; exit 1
         fi
         TURN0=$(hc_get | jq -r '.turn // 0')
-        hc send --if idle "$HC_T" "$TEXT" >/dev/null 2>&1 || { echo "hc send to $NAME ($HC_T) failed" >&2; exit 1; }
+        SOUT=$(hc_send "$TEXT" 2>&1) || { echo "hc send to $NAME ($HC_T) failed: $SOUT" >&2; exit 1; }
         for _ in $(seq 1 30); do
           G=$(hc_get) || break
           if [ "$(printf '%s' "$G" | jq -r '.turn // 0')" -gt "$TURN0" ] \
